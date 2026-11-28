@@ -10,7 +10,7 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust targets
         run: |
@@ -42,16 +42,21 @@ jobs:
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $dumpbin = & $vswhere -latest -products * -find "VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
           if (-not $dumpbin) { throw "dumpbin.exe not found" }
-          $names = "ListLoadW","ListLoadNextW","ListCloseWindow","ListGetDetectString","ListSearchTextW","ListSendCommand","ListSetDefaultParams"
+          # 32-bit Total Commander requires the ANSI functions (ListLoad) too.
+          $names = "ListLoad","ListLoadW","ListLoadNext","ListLoadNextW","ListCloseWindow","ListGetDetectString",
+                   "ListSearchText","ListSearchTextW","ListSendCommand","ListSetDefaultParams"
           foreach ($f in "dist\NFOLister.wlx","dist\NFOLister.wlx64") {
-            $out = & $dumpbin /nologo /exports $f | Out-String
-            Write-Host "== $f"; Write-Host $out
+            $lines = & $dumpbin /nologo /exports $f
+            Write-Host "== $f"; $lines | ForEach-Object { Write-Host $_ }
+            # Export rows: ordinal hint RVA name
+            $exported = $lines | ForEach-Object { if ($_ -match '^\s+\d+\s+[0-9A-F]+\s+[0-9A-F]{8}\s+(\S+)') { $Matches[1] } }
             foreach ($n in $names) {
-              if ($out -notmatch "\s$n(\s|$)") { throw "$f does not export $n" }
+              $count = @($exported | Where-Object { $_ -ceq $n }).Count
+              if ($count -ne 1) { throw "$f exports $n $count times (expected 1)" }
             }
           }
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: NFOLister
           path: dist/*

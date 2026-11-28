@@ -455,12 +455,12 @@ pub fn command(hwnd: HWND, cmd: i32, param: i32) -> bool {
     true
 }
 
-/// Dark or light for this window. "As in TC" reads wincmd.ini (DarkMode 0/1/2).
-fn resolve_dark(settings: &Settings, _show_flags: i32) -> bool {
+/// Dark or light for this window. "As in TC" uses the lcp_darkmode flag (TC 10+).
+fn resolve_dark(settings: &Settings, show_flags: i32) -> bool {
     match settings.theme {
         ThemeChoice::Light => false,
         ThemeChoice::Dark => true,
-        ThemeChoice::Tc => ini::tc_is_dark(),
+        ThemeChoice::Tc => show_flags & LCP_DARKMODE != 0,
     }
 }
 

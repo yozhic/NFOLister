@@ -4,11 +4,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 
 use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
 
 use crate::ini;
 use crate::viewer;
-use crate::wide::{from_wide, from_wide_ptr};
+use crate::wide::{from_ansi_ptr, from_wide_ptr};
 
 pub const LISTPLUGIN_OK: i32 = 0;
 pub const LISTPLUGIN_ERROR: i32 = 1;
@@ -58,6 +57,35 @@ pub extern "system" fn ListLoadNextW(parent: HWND, list_win: HWND, file_to_load:
     })
 }
 
+// ANSI functions. 32-bit Total Commander requires ListLoad: a plugin with only
+// the W functions is "not a valid plugin" (help: unicode_support.htm). On NT
+// systems TC calls the W functions; these are a fallback and convert the path.
+
+#[unsafe(no_mangle)]
+pub extern "system" fn ListLoad(parent: HWND, file_to_load: *const u8, show_flags: i32) -> HWND {
+    guard(std::ptr::null_mut(), || {
+        let path = PathBuf::from(unsafe { from_ansi_ptr(file_to_load) });
+        viewer::create(parent, &path, show_flags).unwrap_or(std::ptr::null_mut())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn ListLoadNext(parent: HWND, list_win: HWND, file_to_load: *const u8, show_flags: i32) -> i32 {
+    guard(LISTPLUGIN_ERROR, || {
+        let _ = parent;
+        let path = PathBuf::from(unsafe { from_ansi_ptr(file_to_load) });
+        if viewer::load_next(list_win, &path, show_flags) { LISTPLUGIN_OK } else { LISTPLUGIN_ERROR }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn ListSearchText(list_win: HWND, search_string: *const u8, search_parameter: i32) -> i32 {
+    guard(LISTPLUGIN_ERROR, || {
+        let needle = unsafe { from_ansi_ptr(search_string) };
+        if viewer::search(list_win, &needle, search_parameter) { LISTPLUGIN_OK } else { LISTPLUGIN_ERROR }
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn ListCloseWindow(list_win: HWND) {
     guard((), || viewer::close(list_win))
@@ -100,16 +128,11 @@ pub extern "system" fn ListSetDefaultParams(dps: *const ListDefaultParamStruct) 
             return;
         }
         let name = unsafe { &(*dps).default_ini_name };
-        let len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
-        if len == 0 {
-            return;
-        }
-        let mut buf = vec![0u16; 520];
-        let n = unsafe {
-            MultiByteToWideChar(CP_ACP, 0, name.as_ptr(), len as i32, buf.as_mut_ptr(), buf.len() as i32)
-        };
-        if n > 0 {
-            ini::set_default_ini(Some(PathBuf::from(from_wide(&buf[..n as usize]))));
+        if name.contains(&0) {
+            let path = unsafe { from_ansi_ptr(name.as_ptr()) };
+            if !path.is_empty() {
+                ini::set_default_ini(Some(PathBuf::from(path)));
+            }
         }
     })
 }

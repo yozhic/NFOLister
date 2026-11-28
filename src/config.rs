@@ -35,7 +35,7 @@ impl ViewMode {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThemeChoice {
-    /// As in Total Commander (wincmd.ini, [Configuration] DarkMode).
+    /// As in Total Commander: the lcp_darkmode flag from Lister (TC 10+).
     Tc,
     Light,
     Dark,
@@ -262,15 +262,6 @@ impl Settings {
     }
 }
 
-/// Value of the TC key [Configuration] DarkMode: 0 = light, 1 = as in Windows, 2 = dark.
-pub fn tc_dark_mode(dark_mode_value: Option<i32>, system_is_dark: impl FnOnce() -> bool) -> bool {
-    match dark_mode_value {
-        Some(2) => true,
-        Some(1) => system_is_dark(),
-        _ => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,14 +311,5 @@ mod tests {
         assert_eq!(parse_color("#12345"), None);
         assert_eq!(mix(rgb(0, 0, 0), rgb(255, 255, 255), 255), rgb(255, 255, 255));
         assert_eq!(mix(rgb(0, 0, 0), rgb(255, 255, 255), 0), 0);
-    }
-
-    #[test]
-    fn tc_dark() {
-        assert!(!tc_dark_mode(Some(0), || true));
-        assert!(tc_dark_mode(Some(1), || true));
-        assert!(!tc_dark_mode(Some(1), || false));
-        assert!(tc_dark_mode(Some(2), || false));
-        assert!(!tc_dark_mode(None, || true));
     }
 }

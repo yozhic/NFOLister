@@ -1,5 +1,5 @@
 //! Windows side of the settings: find wincmd.ini, lsplugin.ini and
-//! NFOLister.ini, read and write keys, detect the theme of Total Commander.
+//! NFOLister.ini, read and write keys.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -14,10 +14,9 @@ use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
     GetModuleHandleExW,
 };
-use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::System::WindowsProgramming::{GetPrivateProfileStringW, WritePrivateProfileStringW};
 
-use crate::config::{SECTION, Settings, tc_dark_mode};
+use crate::config::{SECTION, Settings};
 use crate::paths;
 use crate::wide::{from_wide, wide, wide_path};
 
@@ -219,32 +218,4 @@ impl Store {
             tried.push(f);
         }
     }
-}
-
-/// Windows app theme: HKCU\...\Themes\Personalize AppsUseLightTheme = 0 means dark.
-pub fn system_is_dark() -> bool {
-    let key = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
-    let name = wide("AppsUseLightTheme");
-    let mut value: u32 = 1;
-    let mut size = std::mem::size_of::<u32>() as u32;
-    let rc = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            key.as_ptr(),
-            name.as_ptr(),
-            RRF_RT_REG_DWORD,
-            std::ptr::null_mut(),
-            &mut value as *mut u32 as *mut _,
-            &mut size,
-        )
-    };
-    rc == 0 && value == 0
-}
-
-/// Theme of Total Commander from wincmd.ini [Configuration] DarkMode.
-pub fn tc_is_dark() -> bool {
-    let value = wincmd_ini()
-        .and_then(|w| read_string(&w, "Configuration", "DarkMode"))
-        .and_then(|v| v.trim().parse::<i32>().ok());
-    tc_dark_mode(value, system_is_dark)
 }
