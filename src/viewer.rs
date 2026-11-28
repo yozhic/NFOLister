@@ -1,0 +1,1451 @@
+//! The Lister child window: loading, drawing (rendered and classic), scrolling,
+//! selection, search, status bar and the charset menu.
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use infekt_core::nfo_data::NfoData;
+use infekt_core::nfo_renderer_grid::NfoRendererBlockShape as Shape;
+
+use windows_sys::Win32::Foundation::{GlobalFree, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+use windows_sys::Win32::UI::Controls::{
+    DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_SELECTED, ODT_MENU, SetScrollInfo, SetWindowTheme,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+use crate::config::{CHARSETS, KEY_CHARSET, KEY_MODE, Palette, Settings, ThemeChoice, ViewMode, mix};
+use crate::ini::{self, Store};
+use crate::plugin::*;
+use crate::textops::{self, Hit, Pos, SearchOptions};
+use crate::wide::wide;
+
+const CLASS_NAME: &str = "NFOListerWindow";
+const MK_SHIFT_FLAG: u32 = 0x0004;
+const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+static LIVE_WINDOWS: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatusItem {
+    Rendered,
+    Classic,
+    Charset,
+}
+
+/// Work that must run after the borrow of the viewer ends, because it sends
+/// messages back to our window (menus, focus, shell).
+enum Deferred {
+    None,
+    CharsetMenu(i32, i32),
+    OpenUrl(String),
+}
+
+struct LinkSpan {
+    row: usize,
+    c0: usize,
+    c1: usize,
+    url: String,
+}
+
+struct Fonts {
+    classic: HFONT,
+    rendered: HFONT,
+    rendered_link: HFONT,
+    status: HFONT,
+}
+
+impl Fonts {
+    fn delete(&mut self) {
+        for f in [self.classic, self.rendered, self.rendered_link, self.status] {
+            if !f.is_null() {
+                unsafe { DeleteObject(f) };
+            }
+        }
+    }
+}
+
+struct Viewer {
+    hwnd: HWND,
+    parent: HWND,
+    vbar: HWND,
+    hbar: HWND,
+
+    store: Store,
+    settings: Settings,
+    mode: ViewMode,
+    charset: usize,
+    dark: bool,
+    pal: Palette,
+
+    file: PathBuf,
+    nfo: NfoData,
+    lines: Vec<Vec<char>>,
+    cols: usize,
+    links: Vec<LinkSpan>,
+    error: Option<String>,
+
+    dpi: i32,
+    fonts: Fonts,
+    classic_cell: (i32, i32),
+    rendered_cell: (i32, i32),
+    status_h: i32,
+
+    top: i32,
+    left: i32,
+    view: RECT,
+    wheel_rest: i32,
+
+    sel_a: Pos,
+    sel_b: Pos,
+    selecting: bool,
+    press_link: Option<String>,
+    last_hit: Option<Hit>,
+
+    status_items: Vec<(RECT, StatusItem)>,
+    hover: Option<StatusItem>,
+    tracking_leave: bool,
+    last_percent: i32,
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+
+fn scale(v: i32, dpi: i32) -> i32 {
+    (v * dpi + 48) / 96
+}
+
+fn rect(l: i32, t: i32, r: i32, b: i32) -> RECT {
+    RECT { left: l, top: t, right: r, bottom: b }
+}
+
+fn in_rect(r: &RECT, x: i32, y: i32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+fn fill(dc: HDC, r: &RECT, color: u32) {
+    unsafe {
+        let b = CreateSolidBrush(color);
+        FillRect(dc, r, b);
+        DeleteObject(b);
+    }
+}
+
+fn make_font(face: &str, height: i32, underline: bool) -> HFONT {
+    let mut lf: LOGFONTW = unsafe { std::mem::zeroed() };
+    lf.lfHeight = height;
+    lf.lfWeight = FW_NORMAL as i32;
+    lf.lfUnderline = underline as u8;
+    lf.lfCharSet = DEFAULT_CHARSET as _;
+    lf.lfOutPrecision = OUT_DEFAULT_PRECIS as _;
+    lf.lfClipPrecision = CLIP_DEFAULT_PRECIS as _;
+    lf.lfQuality = CLEARTYPE_QUALITY as _;
+    lf.lfPitchAndFamily = (FIXED_PITCH as u32 | FF_MODERN as u32) as u8;
+    for (i, c) in face.encode_utf16().take(31).enumerate() {
+        lf.lfFaceName[i] = c;
+    }
+    unsafe { CreateFontIndirectW(&lf) }
+}
+
+fn text_metrics(font: HFONT) -> (i32, i32) {
+    unsafe {
+        let dc = GetDC(std::ptr::null_mut());
+        let old = SelectObject(dc, font);
+        let mut tm: TEXTMETRICW = std::mem::zeroed();
+        GetTextMetricsW(dc, &mut tm);
+        SelectObject(dc, old);
+        ReleaseDC(std::ptr::null_mut(), dc);
+        (tm.tmAveCharWidth.max(1), tm.tmHeight.max(1))
+    }
+}
+
+fn text_width(dc: HDC, s: &str) -> i32 {
+    let w: Vec<u16> = s.encode_utf16().collect();
+    let mut sz = SIZE { cx: 0, cy: 0 };
+    unsafe { GetTextExtentPoint32W(dc, w.as_ptr(), w.len() as i32, &mut sz) };
+    sz.cx
+}
+
+fn draw_text(dc: HDC, s: &str, r: &RECT, flags: u32) {
+    let mut w: Vec<u16> = s.encode_utf16().collect();
+    let mut r = *r;
+    unsafe { DrawTextW(dc, w.as_mut_ptr(), w.len() as i32, &mut r, flags) };
+}
+
+fn screen_dpi() -> i32 {
+    unsafe {
+        let dc = GetDC(std::ptr::null_mut());
+        let dpi = GetDeviceCaps(dc, LOGPIXELSY as _);
+        ReleaseDC(std::ptr::null_mut(), dc);
+        if dpi > 0 { dpi } else { 96 }
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+unsafe fn set_ptr(hwnd: HWND, p: *mut Viewer) {
+    unsafe { SetWindowLongPtrW(hwnd, 0, p as isize) };
+}
+#[cfg(target_pointer_width = "64")]
+unsafe fn get_ptr(hwnd: HWND) -> *mut Viewer {
+    unsafe { GetWindowLongPtrW(hwnd, 0) as *mut Viewer }
+}
+#[cfg(target_pointer_width = "32")]
+unsafe fn set_ptr(hwnd: HWND, p: *mut Viewer) {
+    unsafe { SetWindowLongW(hwnd, 0, p as i32) };
+}
+#[cfg(target_pointer_width = "32")]
+unsafe fn get_ptr(hwnd: HWND) -> *mut Viewer {
+    unsafe { GetWindowLongW(hwnd, 0) as usize as *mut Viewer }
+}
+
+fn viewer_of(hwnd: HWND) -> Option<&'static mut Viewer> {
+    if hwnd.is_null() {
+        return None;
+    }
+    let class = class_name_of(hwnd);
+    if class != CLASS_NAME {
+        return None;
+    }
+    let p = unsafe { get_ptr(hwnd) };
+    if p.is_null() { None } else { Some(unsafe { &mut *p }) }
+}
+
+fn class_name_of(hwnd: HWND) -> String {
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+fn safe_url(url: &str) -> bool {
+    let u = url.to_ascii_lowercase();
+    ["http://", "https://", "ftp://", "mailto:"].iter().any(|p| u.starts_with(p))
+}
+
+// ---------------------------------------------------------------------------
+// Window class
+
+fn ensure_class() -> bool {
+    let name = wide(CLASS_NAME);
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: 0,
+        lpfnWndProc: Some(wnd_proc),
+        cbClsExtra: 0,
+        cbWndExtra: std::mem::size_of::<usize>() as i32,
+        hInstance: ini::module_handle(),
+        hIcon: std::ptr::null_mut(),
+        hCursor: std::ptr::null_mut(),
+        hbrBackground: std::ptr::null_mut(),
+        lpszMenuName: std::ptr::null(),
+        lpszClassName: name.as_ptr(),
+        hIconSm: std::ptr::null_mut(),
+    };
+    let atom = unsafe { RegisterClassExW(&wc) };
+    // ERROR_CLASS_ALREADY_EXISTS (1410) is fine: another Lister window is open.
+    atom != 0 || unsafe { windows_sys::Win32::Foundation::GetLastError() } == 1410
+}
+
+fn release_class() {
+    if LIVE_WINDOWS.fetch_sub(1, Ordering::SeqCst) == 1 {
+        let name = wide(CLASS_NAME);
+        unsafe { UnregisterClassW(name.as_ptr(), ini::module_handle()) };
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public entry points used by plugin.rs
+
+pub fn create(parent: HWND, path: &Path, show_flags: i32) -> Option<HWND> {
+    let store = Store::locate();
+    let settings = store.load();
+
+    let mut nfo = NfoData::new();
+    nfo.set_charset(CHARSETS[settings.charset].2);
+    let error = match nfo.load_from_file(path) {
+        Ok(()) => None,
+        // Auto detection failed: let Lister try other plugins or its own viewer.
+        Err(_) if settings.charset == 0 => return None,
+        Err(e) => Some(e),
+    };
+
+    if !ensure_class() {
+        return None;
+    }
+
+    let mut pr = rect(0, 0, 0, 0);
+    unsafe { GetClientRect(parent, &mut pr) };
+    let name = wide(CLASS_NAME);
+    let hwnd = unsafe {
+        CreateWindowExW(
+            0,
+            name.as_ptr(),
+            std::ptr::null(),
+            WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
+            0,
+            0,
+            pr.right - pr.left,
+            pr.bottom - pr.top,
+            parent,
+            std::ptr::null_mut(),
+            ini::module_handle(),
+            std::ptr::null(),
+        )
+    };
+    if hwnd.is_null() {
+        if LIVE_WINDOWS.load(Ordering::SeqCst) == 0 {
+            let name = wide(CLASS_NAME);
+            unsafe { UnregisterClassW(name.as_ptr(), ini::module_handle()) };
+        }
+        return None;
+    }
+    LIVE_WINDOWS.fetch_add(1, Ordering::SeqCst);
+
+    let sb_class = wide("SCROLLBAR");
+    let make_bar = |style: i32| unsafe {
+        CreateWindowExW(
+            0,
+            sb_class.as_ptr(),
+            std::ptr::null(),
+            WS_CHILD | style as u32,
+            0,
+            0,
+            0,
+            0,
+            hwnd,
+            std::ptr::null_mut(),
+            ini::module_handle(),
+            std::ptr::null(),
+        )
+    };
+    let vbar = make_bar(SBS_VERT);
+    let hbar = make_bar(SBS_HORZ);
+
+    let dpi = screen_dpi();
+    let dark = resolve_dark(&settings, show_flags);
+    let mut v = Box::new(Viewer {
+        hwnd,
+        parent,
+        vbar,
+        hbar,
+        store,
+        mode: settings.mode,
+        charset: settings.charset,
+        dark,
+        pal: settings.palette(dark),
+        settings,
+        file: path.to_path_buf(),
+        nfo,
+        lines: Vec::new(),
+        cols: 0,
+        links: Vec::new(),
+        error,
+        dpi,
+        fonts: Fonts {
+            classic: std::ptr::null_mut(),
+            rendered: std::ptr::null_mut(),
+            rendered_link: std::ptr::null_mut(),
+            status: std::ptr::null_mut(),
+        },
+        classic_cell: (8, 16),
+        rendered_cell: (7, 12),
+        status_h: 22,
+        top: 0,
+        left: 0,
+        view: rect(0, 0, 0, 0),
+        wheel_rest: 0,
+        sel_a: Pos::default(),
+        sel_b: Pos::default(),
+        selecting: false,
+        press_link: None,
+        last_hit: None,
+        status_items: Vec::new(),
+        hover: None,
+        tracking_leave: false,
+        last_percent: -1,
+    });
+    v.make_fonts();
+    v.extract_content();
+    v.apply_scrollbar_theme();
+    let p = Box::into_raw(v);
+    unsafe { set_ptr(hwnd, p) };
+    let v = unsafe { &mut *p };
+    v.layout();
+    unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+    Some(hwnd)
+}
+
+pub fn load_next(hwnd: HWND, path: &Path, show_flags: i32) -> bool {
+    let Some(v) = viewer_of(hwnd) else { return false };
+    let mut nfo = NfoData::new();
+    nfo.set_charset(CHARSETS[v.charset].2);
+    match nfo.load_from_file(path) {
+        Ok(()) => v.error = None,
+        Err(_) if v.charset == 0 => return false,
+        Err(e) => v.error = Some(e),
+    }
+    v.nfo = nfo;
+    v.file = path.to_path_buf();
+    if v.settings.theme == ThemeChoice::Tc {
+        v.set_dark(resolve_dark(&v.settings, show_flags));
+    }
+    v.after_load();
+    true
+}
+
+pub fn close(hwnd: HWND) {
+    if viewer_of(hwnd).is_none() {
+        unsafe { DestroyWindow(hwnd) };
+        return;
+    }
+    unsafe { DestroyWindow(hwnd) };
+    release_class();
+}
+
+pub fn search(hwnd: HWND, needle: &str, params: i32) -> bool {
+    let Some(v) = viewer_of(hwnd) else { return false };
+    let opts = SearchOptions {
+        match_case: params & LCS_MATCHCASE != 0,
+        whole_words: params & LCS_WHOLEWORDS != 0,
+        backwards: params & LCS_BACKWARDS != 0,
+    };
+    let from = if params & LCS_FINDFIRST != 0 {
+        None
+    } else {
+        v.last_hit.map(|h| if opts.backwards { h.start } else { Pos::new(h.start.row, h.start.col + 1) })
+    };
+    match textops::search(&v.lines, needle, from, &opts) {
+        Some(hit) => {
+            v.last_hit = Some(hit);
+            v.sel_a = hit.start;
+            v.sel_b = hit.end();
+            v.ensure_visible(hit.start, hit.end());
+            v.invalidate();
+            true
+        }
+        None => false,
+    }
+}
+
+pub fn command(hwnd: HWND, cmd: i32, param: i32) -> bool {
+    let Some(v) = viewer_of(hwnd) else { return false };
+    match cmd {
+        LC_COPY => v.copy_selection(),
+        LC_SELECTALL => {
+            v.sel_a = Pos::default();
+            v.sel_b = textops::end_pos(&v.lines);
+            v.invalidate();
+        }
+        LC_SETPERCENT => {
+            let max_top = (v.content_size().1 - v.view_h()).max(0);
+            v.scroll_to(v.left, max_top * param.clamp(0, 100) / 100);
+        }
+        LC_NEWPARAMS => {
+            // Live theme switch in Total Commander.
+            if v.settings.theme == ThemeChoice::Tc {
+                v.set_dark(param & LCP_DARKMODE != 0);
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Dark or light for this window. "As in TC" reads wincmd.ini (DarkMode 0/1/2).
+fn resolve_dark(settings: &Settings, _show_flags: i32) -> bool {
+    match settings.theme {
+        ThemeChoice::Light => false,
+        ThemeChoice::Dark => true,
+        ThemeChoice::Tc => ini::tc_is_dark(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Viewer
+
+impl Viewer {
+    fn make_fonts(&mut self) {
+        self.fonts.delete();
+        let s = &self.settings;
+        let pt = |size: i32| -((size * self.dpi + 36) / 72);
+        self.fonts.classic = make_font(&s.classic_font.face, pt(s.classic_font.size), false);
+        self.rendered_cell = (scale(s.block_width, self.dpi), scale(s.block_height, self.dpi));
+        let rh = if s.rendered_font.size > 0 { pt(s.rendered_font.size) } else { self.rendered_cell.1 };
+        self.fonts.rendered = make_font(&s.rendered_font.face, rh, false);
+        self.fonts.rendered_link = make_font(&s.rendered_font.face, rh, true);
+        self.fonts.status = make_font(&s.status_font.face, pt(s.status_font.size), false);
+        self.classic_cell = text_metrics(self.fonts.classic);
+        self.status_h = text_metrics(self.fonts.status).1 + scale(8, self.dpi);
+    }
+
+    /// Copy the character grid and the link spans out of the engine.
+    fn extract_content(&mut self) {
+        self.lines.clear();
+        self.links.clear();
+        self.cols = 0;
+        if self.error.is_some() || !self.nfo.is_loaded() {
+            return;
+        }
+        let h = self.nfo.grid_height();
+        let w = self.nfo.grid_width();
+        for row in 0..h {
+            let mut line = Vec::new();
+            for col in 0..w {
+                match self.nfo.grid_char(row, col) {
+                    Some('\0') | None => break,
+                    Some(c) => line.push(c),
+                }
+            }
+            while line.last() == Some(&' ') {
+                line.pop();
+            }
+            self.cols = self.cols.max(line.len());
+            self.lines.push(line);
+        }
+        if let Some(grid) = self.nfo.get_renderer_grid() {
+            for line in &grid.lines {
+                for link in &line.links {
+                    self.links.push(LinkSpan {
+                        row: line.row,
+                        c0: link.col,
+                        c1: link.col + link.text.chars().count(),
+                        url: link.url.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    fn after_load(&mut self) {
+        self.extract_content();
+        self.top = 0;
+        self.left = 0;
+        self.sel_a = Pos::default();
+        self.sel_b = Pos::default();
+        self.last_hit = None;
+        self.last_percent = -1;
+        self.layout();
+        self.invalidate();
+    }
+
+    fn reload(&mut self) {
+        let mut nfo = NfoData::new();
+        nfo.set_charset(CHARSETS[self.charset].2);
+        self.error = nfo.load_from_file(&self.file).err();
+        self.nfo = nfo;
+        self.after_load();
+    }
+
+    fn set_dark(&mut self, dark: bool) {
+        if dark == self.dark {
+            return;
+        }
+        self.dark = dark;
+        self.pal = self.settings.palette(dark);
+        self.apply_scrollbar_theme();
+        self.invalidate();
+    }
+
+    /// System scroll bars. Dark: the per-window "DarkMode_Explorer" theme,
+    /// no global hooks (see README, section "Scroll bars").
+    fn apply_scrollbar_theme(&self) {
+        let theme = wide(if self.dark { "DarkMode_Explorer" } else { "Explorer" });
+        for bar in [self.vbar, self.hbar] {
+            if bar.is_null() {
+                continue;
+            }
+            unsafe {
+                SetWindowTheme(bar, theme.as_ptr(), std::ptr::null());
+                InvalidateRect(bar, std::ptr::null(), 1);
+            }
+        }
+    }
+
+    fn cell(&self) -> (i32, i32) {
+        match self.mode {
+            ViewMode::Rendered => self.rendered_cell,
+            ViewMode::Classic => self.classic_cell,
+        }
+    }
+
+    fn margin(&self) -> i32 {
+        scale(6, self.dpi)
+    }
+
+    fn content_size(&self) -> (i32, i32) {
+        let (cw, ch) = self.cell();
+        let m = self.margin();
+        (m * 2 + self.cols as i32 * cw, m * 2 + self.lines.len() as i32 * ch)
+    }
+
+    fn view_h(&self) -> i32 {
+        self.view.bottom - self.view.top
+    }
+
+    fn view_w(&self) -> i32 {
+        self.view.right - self.view.left
+    }
+
+    fn client(&self) -> RECT {
+        let mut r = rect(0, 0, 0, 0);
+        unsafe { GetClientRect(self.hwnd, &mut r) };
+        r
+    }
+
+    fn status_rect(&self) -> RECT {
+        let c = self.client();
+        rect(0, (c.bottom - self.status_h).max(0), c.right, c.bottom)
+    }
+
+    fn invalidate(&self) {
+        unsafe { InvalidateRect(self.hwnd, std::ptr::null(), 0) };
+    }
+
+    fn layout(&mut self) {
+        let c = self.client();
+        let avail_w = c.right;
+        let avail_h = (c.bottom - self.status_h).max(0);
+        let sbw = unsafe { GetSystemMetrics(SM_CXVSCROLL) };
+        let sbh = unsafe { GetSystemMetrics(SM_CYHSCROLL) };
+        let (cw, chh) = self.content_size();
+
+        let (mut show_v, mut show_h) = (false, false);
+        let (mut w, mut h) = (avail_w, avail_h);
+        for _ in 0..2 {
+            show_v = chh > h;
+            w = avail_w - if show_v { sbw } else { 0 };
+            show_h = cw > w;
+            h = avail_h - if show_h { sbh } else { 0 };
+        }
+        self.view = rect(0, 0, w.max(0), h.max(0));
+        unsafe {
+            MoveWindow(self.vbar, w, 0, sbw, h.max(0), 1);
+            MoveWindow(self.hbar, 0, h, w.max(0), sbh, 1);
+            ShowWindow(self.vbar, if show_v { SW_SHOWNA } else { SW_HIDE });
+            ShowWindow(self.hbar, if show_h { SW_SHOWNA } else { SW_HIDE });
+        }
+        self.scroll_to(self.left, self.top);
+    }
+
+    fn update_bar(&self, bar: HWND, max: i32, page: i32, pos: i32) {
+        let si = SCROLLINFO {
+            cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+            fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
+            nMin: 0,
+            nMax: (max - 1).max(0),
+            nPage: page.max(0) as u32,
+            nPos: pos,
+            nTrackPos: 0,
+        };
+        unsafe { SetScrollInfo(bar, SB_CTL, &si, 1) };
+    }
+
+    fn scroll_to(&mut self, left: i32, top: i32) {
+        let (cw, chh) = self.content_size();
+        let max_top = (chh - self.view_h()).max(0);
+        let max_left = (cw - self.view_w()).max(0);
+        let top = top.clamp(0, max_top);
+        let left = left.clamp(0, max_left);
+        let moved = top != self.top || left != self.left;
+        self.top = top;
+        self.left = left;
+        self.update_bar(self.vbar, chh, self.view_h(), top);
+        self.update_bar(self.hbar, cw, self.view_w(), left);
+        if moved {
+            self.invalidate();
+        }
+        self.report_percent();
+    }
+
+    fn report_percent(&mut self) {
+        let chh = self.content_size().1.max(1);
+        let pct = (((self.top + self.view_h()) as i64 * 100) / chh as i64).clamp(0, 100) as i32;
+        if pct != self.last_percent {
+            self.last_percent = pct;
+            let wparam = ((ITM_PERCENT << 16) | pct as u32) as usize;
+            unsafe { PostMessageW(self.parent, WM_COMMAND, wparam, self.hwnd as isize) };
+        }
+    }
+
+    fn ensure_visible(&mut self, a: Pos, b: Pos) {
+        let (cw, ch) = self.cell();
+        let m = self.margin();
+        let y0 = m + a.row as i32 * ch;
+        let y1 = m + (b.row as i32 + 1) * ch;
+        let x0 = m + a.col as i32 * cw;
+        let x1 = m + b.col as i32 * cw;
+        let mut top = self.top;
+        let mut left = self.left;
+        if y0 < top || y1 > top + self.view_h() {
+            top = y0 - self.view_h() / 3;
+        }
+        if x0 < left {
+            left = x0 - m;
+        } else if x1 > left + self.view_w() {
+            left = x1 - self.view_w() + m;
+        }
+        self.scroll_to(left, top);
+    }
+
+    /// Grid position (caret) under a client point.
+    fn pos_at(&self, x: i32, y: i32) -> Pos {
+        let (cw, ch) = self.cell();
+        let m = self.margin();
+        if self.lines.is_empty() {
+            return Pos::default();
+        }
+        let ry = (y + self.top - m).max(0) / ch;
+        let row = (ry as usize).min(self.lines.len() - 1);
+        let rx = (x + self.left - m + cw / 2).max(0) / cw;
+        let col = (rx as usize).min(self.lines[row].len());
+        Pos::new(row, col)
+    }
+
+    /// URL of the link under a client point.
+    fn link_at(&self, x: i32, y: i32) -> Option<String> {
+        if !in_rect(&self.view, x, y) {
+            return None;
+        }
+        let (cw, ch) = self.cell();
+        let m = self.margin();
+        let gy = y + self.top - m;
+        let gx = x + self.left - m;
+        if gy < 0 || gx < 0 {
+            return None;
+        }
+        let row = (gy / ch) as usize;
+        let col = (gx / cw) as usize;
+        self.links.iter().find(|l| l.row == row && col >= l.c0 && col < l.c1).map(|l| l.url.clone())
+    }
+
+    fn copy_selection(&self) {
+        let text = textops::selection_text(&self.lines, self.sel_a, self.sel_b);
+        if text.is_empty() {
+            return;
+        }
+        let w = wide(&text);
+        unsafe {
+            if OpenClipboard(self.hwnd) == 0 {
+                return;
+            }
+            EmptyClipboard();
+            let bytes = w.len() * 2;
+            let h = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if !h.is_null() {
+                let p = GlobalLock(h) as *mut u16;
+                if !p.is_null() {
+                    std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
+                    GlobalUnlock(h);
+                    if SetClipboardData(CF_UNICODETEXT as u32, h).is_null() {
+                        GlobalFree(h);
+                    }
+                } else {
+                    GlobalFree(h);
+                }
+            }
+            CloseClipboard();
+        }
+    }
+
+    fn set_mode(&mut self, mode: ViewMode) {
+        if mode == self.mode {
+            return;
+        }
+        // Keep the first visible line.
+        let (_, ch_old) = self.cell();
+        let row = (self.top / ch_old.max(1)) as i32;
+        self.mode = mode;
+        self.store.set(KEY_MODE, mode.key());
+        let (_, ch_new) = self.cell();
+        self.top = row * ch_new;
+        self.layout();
+        self.invalidate();
+    }
+
+    fn set_charset(&mut self, index: usize) {
+        if index >= CHARSETS.len() {
+            return;
+        }
+        self.charset = index;
+        self.store.set(KEY_CHARSET, CHARSETS[index].0);
+        self.reload();
+    }
+
+    // -----------------------------------------------------------------------
+    // Painting
+
+    fn paint(&mut self, dc: HDC) {
+        let c = self.client();
+        let (w, h) = (c.right.max(1), c.bottom.max(1));
+        unsafe {
+            let mem = CreateCompatibleDC(dc);
+            let bmp = CreateCompatibleBitmap(dc, w, h);
+            let old_bmp = SelectObject(mem, bmp);
+            SetBkMode(mem, TRANSPARENT as _);
+
+            fill(mem, &c, self.pal.back);
+
+            let save = SaveDC(mem);
+            IntersectClipRect(mem, self.view.left, self.view.top, self.view.right, self.view.bottom);
+            if let Some(err) = &self.error {
+                let old = SelectObject(mem, self.fonts.status);
+                SetTextColor(mem, self.pal.text);
+                let m = self.margin() * 2;
+                let r = rect(m, m, self.view.right - m, self.view.bottom - m);
+                draw_text(
+                    mem,
+                    &format!("{err}\n\nChoose another charset in the status bar."),
+                    &r,
+                    DT_LEFT | DT_WORDBREAK,
+                );
+                SelectObject(mem, old);
+            } else {
+                self.paint_selection(mem);
+                match self.mode {
+                    ViewMode::Classic => self.paint_classic(mem),
+                    ViewMode::Rendered => self.paint_rendered(mem),
+                }
+            }
+            RestoreDC(mem, save);
+
+            self.paint_status(mem);
+
+            BitBlt(dc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old_bmp);
+            DeleteObject(bmp);
+            DeleteDC(mem);
+        }
+    }
+
+    fn visible_rows(&self) -> (usize, usize) {
+        let (_, ch) = self.cell();
+        let m = self.margin();
+        let first = ((self.top - m).max(0) / ch) as usize;
+        let last = (((self.top + self.view_h() - m) / ch + 1).max(0) as usize).min(self.lines.len());
+        (first.min(last), last)
+    }
+
+    fn cell_x(&self, col: usize) -> i32 {
+        self.margin() - self.left + col as i32 * self.cell().0
+    }
+
+    fn cell_y(&self, row: usize) -> i32 {
+        self.margin() - self.top + row as i32 * self.cell().1
+    }
+
+    fn paint_selection(&self, dc: HDC) {
+        let (first, last) = self.visible_rows();
+        let (cw, ch) = self.cell();
+        for row in first..last {
+            if let Some((c0, c1)) = textops::row_range(self.sel_a, self.sel_b, row) {
+                let len = self.lines[row].len();
+                // A selected line break is shown as one extra cell.
+                let c1 = if c1 == usize::MAX { len + 1 } else { c1.min(len) };
+                if c1 <= c0 {
+                    continue;
+                }
+                let y = self.cell_y(row);
+                let r = rect(self.cell_x(c0), y, self.cell_x(c0) + (c1 - c0) as i32 * cw, y + ch);
+                fill(dc, &r, self.pal.selection);
+            }
+        }
+    }
+
+    fn draw_run(&self, dc: HDC, row: usize, col: usize, chars: &[char], color: u32) {
+        if chars.is_empty() {
+            return;
+        }
+        let (text, dx) = textops::utf16_with_advances(chars, self.cell().0);
+        unsafe {
+            SetTextColor(dc, color);
+            ExtTextOutW(
+                dc,
+                self.cell_x(col),
+                self.cell_y(row),
+                0,
+                std::ptr::null(),
+                text.as_ptr(),
+                text.len() as u32,
+                dx.as_ptr(),
+            );
+        }
+    }
+
+    fn paint_classic(&self, dc: HDC) {
+        let (first, last) = self.visible_rows();
+        unsafe {
+            let old = SelectObject(dc, self.fonts.classic);
+            for row in first..last {
+                let line = &self.lines[row];
+                // Split the line into normal text and link runs.
+                let mut col = 0usize;
+                let mut spans: Vec<&LinkSpan> = self.links.iter().filter(|l| l.row == row).collect();
+                spans.sort_by_key(|l| l.c0);
+                for span in spans {
+                    let c0 = span.c0.min(line.len());
+                    let c1 = span.c1.min(line.len());
+                    if c0 > col {
+                        self.draw_run(dc, row, col, &line[col..c0], self.pal.text);
+                    }
+                    if c1 > c0 {
+                        self.draw_run(dc, row, c0, &line[c0..c1], self.pal.link);
+                    }
+                    col = col.max(c1);
+                }
+                if col < line.len() {
+                    self.draw_run(dc, row, col, &line[col..], self.pal.text);
+                }
+            }
+            SelectObject(dc, old);
+        }
+    }
+
+    fn paint_rendered(&self, dc: HDC) {
+        let Some(grid) = self.nfo.get_renderer_grid() else { return };
+        let (first, last) = self.visible_rows();
+        let (cw, ch) = self.cell();
+        let p = &self.pal;
+        unsafe {
+            let brushes = [
+                CreateSolidBrush(p.block),
+                CreateSolidBrush(mix(p.back, p.block, 64)),
+                CreateSolidBrush(mix(p.back, p.block, 128)),
+                CreateSolidBrush(mix(p.back, p.block, 192)),
+            ];
+            let start = grid.lines.partition_point(|l| l.row < first);
+            for line in grid.lines[start..].iter().take_while(|l| l.row < last) {
+                let y = self.cell_y(line.row);
+                for group in &line.block_groups {
+                    for (i, shape) in group.blocks.iter().enumerate() {
+                        let x = self.cell_x(group.col + i);
+                        let full = rect(x, y, x + cw, y + ch);
+                        let (r, brush) = match shape {
+                            Shape::FullBlock => (full, brushes[0]),
+                            Shape::FullBlockLightShade => (full, brushes[1]),
+                            Shape::FullBlockMediumShade => (full, brushes[2]),
+                            Shape::FullBlockDarkShade => (full, brushes[3]),
+                            Shape::LowerHalf => (rect(x, y + ch / 2, x + cw, y + ch), brushes[0]),
+                            Shape::UpperHalf => (rect(x, y, x + cw, y + ch / 2), brushes[0]),
+                            Shape::LeftHalf => (rect(x, y, x + cw / 2, y + ch), brushes[0]),
+                            Shape::RightHalf => (rect(x + cw / 2, y, x + cw, y + ch), brushes[0]),
+                            Shape::BlackSquare | Shape::BlackSquareSmall => {
+                                let side = if *shape == Shape::BlackSquare { cw * 3 / 4 } else { cw / 2 }.max(1);
+                                let sx = x + (cw - side) / 2;
+                                let sy = y + (ch - side) / 2;
+                                (rect(sx, sy, sx + side, sy + side), brushes[0])
+                            }
+                            _ => continue,
+                        };
+                        FillRect(dc, &r, brush);
+                    }
+                }
+            }
+            for b in brushes {
+                DeleteObject(b);
+            }
+
+            let old = SelectObject(dc, self.fonts.rendered);
+            for line in grid.lines[start..].iter().take_while(|l| l.row < last) {
+                for t in &line.text_flights {
+                    let chars: Vec<char> = t.text.chars().collect();
+                    self.draw_run(dc, line.row, t.col, &chars, p.text);
+                }
+            }
+            SelectObject(dc, self.fonts.rendered_link);
+            for line in grid.lines[start..].iter().take_while(|l| l.row < last) {
+                for l in &line.links {
+                    let chars: Vec<char> = l.text.chars().collect();
+                    self.draw_run(dc, line.row, l.col, &chars, p.link);
+                }
+            }
+            SelectObject(dc, old);
+        }
+    }
+
+    fn charset_label(&self) -> String {
+        if self.charset == 0 {
+            if self.error.is_none() && self.nfo.is_loaded() {
+                format!("Auto: {}", self.nfo.get_charset_name())
+            } else {
+                "Auto".to_string()
+            }
+        } else {
+            CHARSETS[self.charset].1.to_string()
+        }
+    }
+
+    fn paint_status(&mut self, dc: HDC) {
+        let sr = self.status_rect();
+        let p = self.pal;
+        let pad = scale(8, self.dpi);
+        let gap = scale(2, self.dpi);
+        unsafe {
+            fill(dc, &sr, p.status_back);
+            fill(dc, &rect(sr.left, sr.top, sr.right, sr.top + 1), p.status_border);
+
+            // Corner between the two scroll bars.
+            if IsWindowVisible(self.vbar) != 0 && IsWindowVisible(self.hbar) != 0 {
+                fill(dc, &rect(self.view.right, self.view.bottom, sr.right, sr.top), p.status_back);
+            }
+
+            let old = SelectObject(dc, self.fonts.status);
+            SetTextColor(dc, p.status_text);
+            self.status_items.clear();
+
+            let mut x = sr.left + gap;
+            let top = sr.top + 1 + gap;
+            let bottom = sr.bottom - gap;
+            let items = [
+                (StatusItem::Rendered, "Rendered".to_string(), self.mode == ViewMode::Rendered),
+                (StatusItem::Classic, "Classic".to_string(), self.mode == ViewMode::Classic),
+                (StatusItem::Charset, format!("{}  \u{25BE}", self.charset_label()), false),
+            ];
+            for (i, (item, label, active)) in items.iter().enumerate() {
+                if i == 2 {
+                    x += pad;
+                    fill(dc, &rect(x - pad / 2, top + gap, x - pad / 2 + 1, bottom - gap), p.status_border);
+                }
+                let w = text_width(dc, label) + pad * 2;
+                let r = rect(x, top, x + w, bottom);
+                if *active {
+                    fill(dc, &r, p.status_active);
+                } else if self.hover == Some(*item) {
+                    fill(dc, &r, mix(p.status_back, p.status_active, 140));
+                }
+                draw_text(dc, label, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                self.status_items.push((r, *item));
+                x += w + gap;
+            }
+
+            if self.error.is_none() {
+                let info = format!("{} \u{00D7} {}", self.cols, self.lines.len());
+                let r = rect(x + pad, top, sr.right - pad, bottom);
+                draw_text(dc, &info, &r, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            }
+            SelectObject(dc, old);
+        }
+    }
+
+    fn status_item_at(&self, x: i32, y: i32) -> Option<StatusItem> {
+        self.status_items.iter().find(|(r, _)| in_rect(r, x, y)).map(|(_, i)| *i)
+    }
+
+    // -----------------------------------------------------------------------
+    // Input
+
+    fn on_scroll(&mut self, vertical: bool, code: i32) {
+        let (cw, ch) = self.cell();
+        let (line, page, pos, bar) = if vertical {
+            (ch, (self.view_h() - ch).max(ch), self.top, self.vbar)
+        } else {
+            (cw * 4, (self.view_w() - cw).max(cw), self.left, self.hbar)
+        };
+        let new = match code {
+            SB_LINEUP => pos - line,
+            SB_LINEDOWN => pos + line,
+            SB_PAGEUP => pos - page,
+            SB_PAGEDOWN => pos + page,
+            SB_TOP => 0,
+            SB_BOTTOM => i32::MAX / 2,
+            SB_THUMBTRACK | SB_THUMBPOSITION => {
+                let mut si = SCROLLINFO {
+                    cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+                    fMask: SIF_TRACKPOS,
+                    nMin: 0,
+                    nMax: 0,
+                    nPage: 0,
+                    nPos: 0,
+                    nTrackPos: 0,
+                };
+                unsafe { GetScrollInfo(bar, SB_CTL, &mut si) };
+                si.nTrackPos
+            }
+            _ => return,
+        };
+        if vertical { self.scroll_to(self.left, new) } else { self.scroll_to(new, self.top) }
+    }
+
+    fn on_wheel(&mut self, delta: i32, horizontal: bool) {
+        let mut lines: u32 = 3;
+        unsafe {
+            SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &mut lines as *mut u32 as *mut _, 0);
+        }
+        let lines = if lines == u32::MAX { 3 } else { lines.max(1) as i32 };
+        self.wheel_rest += delta;
+        let steps = self.wheel_rest / 120 * 120;
+        if steps == 0 {
+            return;
+        }
+        self.wheel_rest -= steps;
+        let (cw, ch) = self.cell();
+        if horizontal {
+            self.scroll_to(self.left + steps / 120 * lines * cw * 2, self.top);
+        } else {
+            self.scroll_to(self.left, self.top - steps / 120 * lines * ch);
+        }
+    }
+
+    fn on_key(&mut self, vk: u16) {
+        let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
+        let (cw, ch) = self.cell();
+        let page = (self.view_h() - ch).max(ch);
+        match vk {
+            VK_UP => self.scroll_to(self.left, self.top - ch),
+            VK_DOWN => self.scroll_to(self.left, self.top + ch),
+            VK_PRIOR => self.scroll_to(self.left, self.top - page),
+            VK_NEXT => self.scroll_to(self.left, self.top + page),
+            VK_HOME => self.scroll_to(0, 0),
+            VK_END => self.scroll_to(0, i32::MAX / 2),
+            VK_LEFT => self.scroll_to(self.left - cw * 4, self.top),
+            VK_RIGHT => self.scroll_to(self.left + cw * 4, self.top),
+            0x41 if ctrl => {
+                self.sel_a = Pos::default();
+                self.sel_b = textops::end_pos(&self.lines);
+                self.invalidate();
+            }
+            0x43 | VK_INSERT if ctrl => self.copy_selection(),
+            _ => {}
+        }
+    }
+
+    fn on_lbutton_down(&mut self, x: i32, y: i32) -> Deferred {
+        if let Some(item) = self.status_item_at(x, y) {
+            match item {
+                StatusItem::Rendered => self.set_mode(ViewMode::Rendered),
+                StatusItem::Classic => self.set_mode(ViewMode::Classic),
+                StatusItem::Charset => {
+                    let r = self.status_items.iter().find(|(_, i)| *i == item).map(|(r, _)| *r).unwrap();
+                    let mut pt = POINT { x: r.left, y: r.top };
+                    unsafe { ClientToScreen(self.hwnd, &mut pt) };
+                    return Deferred::CharsetMenu(pt.x, pt.y);
+                }
+            }
+            return Deferred::None;
+        }
+        if in_rect(&self.view, x, y) {
+            let pos = self.pos_at(x, y);
+            self.sel_a = pos;
+            self.sel_b = pos;
+            self.selecting = true;
+            self.press_link = self.link_at(x, y);
+            self.invalidate();
+        }
+        Deferred::None
+    }
+
+    fn on_mouse_move(&mut self, x: i32, y: i32) {
+        if self.selecting {
+            // Scroll when the mouse leaves the text area while selecting.
+            let (cw, ch) = self.cell();
+            let mut top = self.top;
+            let mut left = self.left;
+            if y < self.view.top {
+                top -= ch;
+            } else if y >= self.view.bottom {
+                top += ch;
+            }
+            if x < self.view.left {
+                left -= cw * 2;
+            } else if x >= self.view.right {
+                left += cw * 2;
+            }
+            if top != self.top || left != self.left {
+                self.scroll_to(left, top);
+            }
+            let pos = self.pos_at(x.clamp(0, self.view.right), y.clamp(0, self.view.bottom.max(1) - 1));
+            if pos != self.sel_b {
+                self.sel_b = pos;
+                self.invalidate();
+            }
+            return;
+        }
+        let hover = self.status_item_at(x, y);
+        if hover != self.hover {
+            self.hover = hover;
+            self.invalidate();
+        }
+        if !self.tracking_leave {
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: self.hwnd,
+                dwHoverTime: 0,
+            };
+            unsafe { TrackMouseEvent(&mut tme) };
+            self.tracking_leave = true;
+        }
+    }
+
+    fn on_lbutton_up(&mut self, x: i32, y: i32) -> Deferred {
+        if !self.selecting {
+            return Deferred::None;
+        }
+        self.selecting = false;
+        let link = self.press_link.take();
+        if self.sel_a == self.sel_b {
+            if let Some(url) = link {
+                if self.link_at(x, y).as_deref() == Some(url.as_str()) && safe_url(&url) {
+                    return Deferred::OpenUrl(url);
+                }
+            }
+        }
+        Deferred::None
+    }
+
+    fn cursor_at(&self, x: i32, y: i32) -> *const u16 {
+        if self.status_item_at(x, y).is_some() || self.link_at(x, y).is_some() { IDC_HAND } else { IDC_ARROW }
+    }
+}
+
+impl Drop for Viewer {
+    fn drop(&mut self) {
+        self.fonts.delete();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Charset menu (owner drawn, so it follows the plugin theme)
+
+fn show_charset_menu(hwnd: HWND, x: i32, y: i32) {
+    let (current, back) = match viewer_of(hwnd) {
+        Some(v) => (v.charset, v.pal.status_back),
+        None => return,
+    };
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
+        for i in 0..CHARSETS.len() {
+            let flags = MF_OWNERDRAW | if i == current { MF_CHECKED } else { 0 };
+            AppendMenuW(menu, flags, i + 1, i as *const u16);
+        }
+        let brush = CreateSolidBrush(back);
+        let mi = MENUINFO {
+            cbSize: std::mem::size_of::<MENUINFO>() as u32,
+            fMask: MIM_BACKGROUND,
+            dwStyle: 0,
+            cyMax: 0,
+            hbrBack: brush,
+            dwContextHelpID: 0,
+            dwMenuData: 0,
+        };
+        SetMenuInfo(menu, &mi);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_NONOTIFY,
+            x,
+            y,
+            0,
+            hwnd,
+            std::ptr::null(),
+        );
+        DestroyMenu(menu);
+        DeleteObject(brush);
+        if cmd > 0 {
+            if let Some(v) = viewer_of(hwnd) {
+                v.set_charset(cmd as usize - 1);
+            }
+        }
+    }
+}
+
+fn measure_menu_item(hwnd: HWND, mis: &mut MEASUREITEMSTRUCT) {
+    let Some(v) = viewer_of(hwnd) else { return };
+    let i = mis.itemData;
+    if i >= CHARSETS.len() {
+        return;
+    }
+    unsafe {
+        let dc = GetDC(hwnd);
+        let old = SelectObject(dc, v.fonts.status);
+        let w = text_width(dc, CHARSETS[i].1);
+        SelectObject(dc, old);
+        ReleaseDC(hwnd, dc);
+        mis.itemWidth = (w + scale(48, v.dpi)) as u32;
+        mis.itemHeight = (text_metrics(v.fonts.status).1 + scale(10, v.dpi)) as u32;
+    }
+}
+
+fn draw_menu_item(hwnd: HWND, dis: &DRAWITEMSTRUCT) {
+    let Some(v) = viewer_of(hwnd) else { return };
+    let i = dis.itemData;
+    if i >= CHARSETS.len() {
+        return;
+    }
+    let p = v.pal;
+    let selected = dis.itemState & ODS_SELECTED != 0;
+    unsafe {
+        let dc = dis.hDC;
+        fill(dc, &dis.rcItem, if selected { p.status_active } else { p.status_back });
+        SetBkMode(dc, TRANSPARENT as _);
+        SetTextColor(dc, p.status_text);
+        let old = SelectObject(dc, v.fonts.status);
+        let r = dis.rcItem;
+        let check_w = scale(24, v.dpi);
+        if i == v.charset {
+            draw_text(dc, "\u{2713}", &rect(r.left, r.top, r.left + check_w, r.bottom), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+        draw_text(
+            dc,
+            CHARSETS[i].1,
+            &rect(r.left + check_w, r.top, r.right, r.bottom),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        SelectObject(dc, old);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Window procedure
+
+fn lparam_xy(lparam: LPARAM) -> (i32, i32) {
+    let x = (lparam & 0xFFFF) as u16 as i16 as i32;
+    let y = ((lparam >> 16) & 0xFFFF) as u16 as i16 as i32;
+    (x, y)
+}
+
+fn run_deferred(hwnd: HWND, d: Deferred) {
+    match d {
+        Deferred::None => {}
+        Deferred::CharsetMenu(x, y) => show_charset_menu(hwnd, x, y),
+        Deferred::OpenUrl(url) => {
+            let op = wide("open");
+            let u = wide(&url);
+            unsafe {
+                ShellExecuteW(hwnd, op.as_ptr(), u.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL);
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match catch_unwind(AssertUnwindSafe(|| handle(hwnd, msg, wparam, lparam))) {
+        Ok(Some(r)) => r,
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+    match msg {
+        WM_ERASEBKGND => Some(1),
+        WM_GETDLGCODE => Some((DLGC_WANTARROWS | DLGC_WANTCHARS) as LRESULT),
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = unsafe { std::mem::zeroed() };
+            let dc = unsafe { BeginPaint(hwnd, &mut ps) };
+            if let Some(v) = viewer_of(hwnd) {
+                v.paint(dc);
+            }
+            unsafe { EndPaint(hwnd, &ps) };
+            Some(0)
+        }
+        WM_SIZE => {
+            if let Some(v) = viewer_of(hwnd) {
+                v.layout();
+                v.invalidate();
+            }
+            Some(0)
+        }
+        WM_VSCROLL | WM_HSCROLL => {
+            let v = viewer_of(hwnd)?;
+            v.on_scroll(msg == WM_VSCROLL, (wparam & 0xFFFF) as i32);
+            Some(0)
+        }
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+            let v = viewer_of(hwnd)?;
+            let delta = ((wparam >> 16) & 0xFFFF) as u16 as i16 as i32;
+            let shift = (wparam & 0xFFFF) as u32 & MK_SHIFT_FLAG != 0;
+            v.on_wheel(delta, msg == WM_MOUSEHWHEEL || shift);
+            Some(0)
+        }
+        WM_KEYDOWN => {
+            let v = viewer_of(hwnd)?;
+            v.on_key(wparam as u16);
+            Some(0)
+        }
+        WM_LBUTTONDOWN => {
+            unsafe { SetFocus(hwnd) };
+            let (x, y) = lparam_xy(lparam);
+            let d = {
+                let v = viewer_of(hwnd)?;
+                let d = v.on_lbutton_down(x, y);
+                if v.selecting {
+                    unsafe { SetCapture(hwnd) };
+                }
+                d
+            };
+            run_deferred(hwnd, d);
+            Some(0)
+        }
+        WM_MOUSEMOVE => {
+            let (x, y) = lparam_xy(lparam);
+            viewer_of(hwnd)?.on_mouse_move(x, y);
+            Some(0)
+        }
+        WM_LBUTTONUP => {
+            let (x, y) = lparam_xy(lparam);
+            let d = viewer_of(hwnd)?.on_lbutton_up(x, y);
+            unsafe { ReleaseCapture() };
+            run_deferred(hwnd, d);
+            Some(0)
+        }
+        WM_CAPTURECHANGED => {
+            if let Some(v) = viewer_of(hwnd) {
+                v.selecting = false;
+            }
+            Some(0)
+        }
+        WM_MOUSELEAVE_MSG => {
+            let v = viewer_of(hwnd)?;
+            v.tracking_leave = false;
+            if v.hover.take().is_some() {
+                v.invalidate();
+            }
+            Some(0)
+        }
+        WM_SETCURSOR => {
+            if (lparam & 0xFFFF) as u32 != HTCLIENT {
+                return None;
+            }
+            let v = viewer_of(hwnd)?;
+            let mut pt = POINT { x: 0, y: 0 };
+            unsafe {
+                GetCursorPos(&mut pt);
+                ScreenToClient(hwnd, &mut pt);
+                SetCursor(LoadCursorW(std::ptr::null_mut(), v.cursor_at(pt.x, pt.y)));
+            }
+            Some(1)
+        }
+        WM_MEASUREITEM => {
+            let mis = unsafe { &mut *(lparam as *mut MEASUREITEMSTRUCT) };
+            if mis.CtlType != ODT_MENU {
+                return None;
+            }
+            measure_menu_item(hwnd, mis);
+            Some(1)
+        }
+        WM_DRAWITEM => {
+            let dis = unsafe { &*(lparam as *const DRAWITEMSTRUCT) };
+            if dis.CtlType != ODT_MENU {
+                return None;
+            }
+            draw_menu_item(hwnd, dis);
+            Some(1)
+        }
+        WM_NCDESTROY => {
+            let p = unsafe { get_ptr(hwnd) };
+            if !p.is_null() {
+                unsafe {
+                    set_ptr(hwnd, std::ptr::null_mut());
+                    drop(Box::from_raw(p));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}

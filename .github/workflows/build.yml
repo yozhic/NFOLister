@@ -1,0 +1,57 @@
+name: Build
+
+on:
+  workflow_dispatch
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust targets
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add x86_64-pc-windows-msvc i686-pc-windows-msvc
+
+      - name: Unit tests
+        run: cargo test --locked
+
+      - name: Build 64-bit
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+
+      - name: Build 32-bit
+        run: cargo build --release --locked --target i686-pc-windows-msvc
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target\x86_64-pc-windows-msvc\release\nfolister.dll dist\NFOLister.wlx64
+          Copy-Item target\i686-pc-windows-msvc\release\nfolister.dll dist\NFOLister.wlx
+          Copy-Item pluginst.inf, NFOLister.sample.ini, LICENSE.txt dist\
+          Get-ChildItem dist
+
+      - name: Check exported functions
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -products * -find "VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
+          if (-not $dumpbin) { throw "dumpbin.exe not found" }
+          $names = "ListLoadW","ListLoadNextW","ListCloseWindow","ListGetDetectString","ListSearchTextW","ListSendCommand","ListSetDefaultParams"
+          foreach ($f in "dist\NFOLister.wlx","dist\NFOLister.wlx64") {
+            $out = & $dumpbin /nologo /exports $f | Out-String
+            Write-Host "== $f"; Write-Host $out
+            foreach ($n in $names) {
+              if ($out -notmatch "\s$n(\s|$)") { throw "$f does not export $n" }
+            }
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NFOLister
+          path: dist/*

@@ -1,0 +1,3 @@
+# Link the C runtime statically: the plugin needs no Visual C++ Redistributable.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

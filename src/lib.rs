@@ -1,0 +1,48 @@
+//! NFOLister — Total Commander Lister plugin (WLX) for .nfo and .diz files.
+//! The text engine is infekt-core from iNFekt (vendor/infekt-core, GPL-2.0).
+
+pub mod config;
+pub mod paths;
+pub mod textops;
+
+#[cfg(windows)]
+mod ini;
+#[cfg(windows)]
+mod plugin;
+#[cfg(windows)]
+mod viewer;
+#[cfg(windows)]
+mod wide;
+
+#[cfg(test)]
+mod engine_patch_tests {
+    use infekt_core::nfo_data::{NfoCharset, NfoData};
+
+    fn temp_file(name: &str, bytes: &[u8]) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!("nfolister-test-{}-{name}", std::process::id()));
+        std::fs::write(&p, bytes).unwrap();
+        p
+    }
+
+    #[test]
+    fn forced_charset_is_used() {
+        // 0xDB is a full block in CP 437 and "Û" in Windows-1252.
+        let p = temp_file("a.nfo", b"\xDB\xDB test\r\n");
+
+        let mut auto = NfoData::new();
+        auto.load_from_file(&p).unwrap();
+        assert_eq!(auto.get_charset(), NfoCharset::Cp437);
+        assert_eq!(auto.grid_char(0, 0), Some('\u{2588}'));
+
+        let mut forced = NfoData::new();
+        forced.set_charset(NfoCharset::Windows1252);
+        forced.load_from_file(&p).unwrap();
+        assert_eq!(forced.get_charset(), NfoCharset::Windows1252);
+        assert_eq!(forced.grid_char(0, 0), Some('\u{00DB}'));
+
+        // The requested charset survives the next load.
+        forced.load_from_file(&p).unwrap();
+        assert_eq!(forced.get_charset(), NfoCharset::Windows1252);
+        let _ = std::fs::remove_file(p);
+    }
+}

@@ -1,0 +1,333 @@
+//! Plugin settings: names of ini keys, default values and parsing.
+//! Platform independent. Reading and writing of ini files is in `ini.rs`.
+
+use infekt_core::nfo_data::NfoCharset;
+
+/// Section name in every settings file.
+pub const SECTION: &str = "NFOLister";
+
+pub const KEY_MODE: &str = "Mode";
+pub const KEY_CHARSET: &str = "Charset";
+pub const KEY_THEME: &str = "Theme";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewMode {
+    Rendered,
+    Classic,
+}
+
+impl ViewMode {
+    pub fn key(self) -> &'static str {
+        match self {
+            ViewMode::Rendered => "rendered",
+            ViewMode::Classic => "classic",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<ViewMode> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "rendered" => Some(ViewMode::Rendered),
+            "classic" => Some(ViewMode::Classic),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThemeChoice {
+    /// As in Total Commander (wincmd.ini, [Configuration] DarkMode).
+    Tc,
+    Light,
+    Dark,
+}
+
+impl ThemeChoice {
+    pub fn parse(s: &str) -> Option<ThemeChoice> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "tc" | "auto" => Some(ThemeChoice::Tc),
+            "light" => Some(ThemeChoice::Light),
+            "dark" => Some(ThemeChoice::Dark),
+            _ => None,
+        }
+    }
+}
+
+/// Charsets offered in the status bar: ini key, menu label, engine value.
+pub const CHARSETS: &[(&str, &str, NfoCharset)] = &[
+    ("auto", "Auto", NfoCharset::Auto),
+    ("cp437", "CP 437", NfoCharset::Cp437),
+    ("utf-8", "UTF-8", NfoCharset::Utf8),
+    ("utf-16", "UTF-16", NfoCharset::Utf16),
+    ("windows-1252", "Windows-1252", NfoCharset::Windows1252),
+    ("cp437-in-utf8", "CP 437 in UTF-8", NfoCharset::Cp437InUtf8),
+    ("cp437-in-utf16", "CP 437 in UTF-16", NfoCharset::Cp437InUtf16),
+    ("cp437-double", "CP 437 double encoded", NfoCharset::Cp437InCp437),
+    ("cp437-strict", "CP 437 strict", NfoCharset::Cp437Strict),
+];
+
+pub fn charset_index(key: &str) -> Option<usize> {
+    let key = key.trim().to_ascii_lowercase();
+    CHARSETS.iter().position(|(k, _, _)| *k == key)
+}
+
+/// Colour as 0x00BBGGRR (Windows COLORREF).
+pub type Color = u32;
+
+pub const fn rgb(r: u8, g: u8, b: u8) -> Color {
+    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+}
+
+/// Parse "#RRGGBB" or "RRGGBB".
+pub fn parse_color(s: &str) -> Option<Color> {
+    let s = s.trim().trim_start_matches('#');
+    if s.len() != 6 || !s.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let v = u32::from_str_radix(s, 16).ok()?;
+    Some(rgb((v >> 16) as u8, (v >> 8) as u8, v as u8))
+}
+
+/// Mix two colours: `t` = 0..=255 share of `b`.
+pub fn mix(a: Color, b: Color, t: u32) -> Color {
+    let ch = |c: Color, shift: u32| (c >> shift) & 0xFF;
+    let m = |shift: u32| (ch(a, shift) * (255 - t) + ch(b, shift) * t) / 255;
+    m(0) | (m(8) << 8) | (m(16) << 16)
+}
+
+/// Colours of one theme.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Palette {
+    pub back: Color,
+    pub text: Color,
+    pub block: Color,
+    pub link: Color,
+    pub selection: Color,
+    pub status_back: Color,
+    pub status_text: Color,
+    pub status_active: Color,
+    pub status_border: Color,
+}
+
+/// Ini key suffixes, the same for both themes: LightBack, DarkBack, ...
+pub const PALETTE_KEYS: &[&str] = &[
+    "Back",
+    "Text",
+    "Block",
+    "Link",
+    "Selection",
+    "StatusBack",
+    "StatusText",
+    "StatusActive",
+    "StatusBorder",
+];
+
+impl Palette {
+    pub const LIGHT: Palette = Palette {
+        back: rgb(0xFF, 0xFF, 0xFF),
+        text: rgb(0x00, 0x00, 0x00),
+        block: rgb(0x20, 0x20, 0x20),
+        link: rgb(0x06, 0x45, 0xAD),
+        selection: rgb(0xAD, 0xD6, 0xFF),
+        status_back: rgb(0xF0, 0xF0, 0xF0),
+        status_text: rgb(0x1A, 0x1A, 0x1A),
+        status_active: rgb(0xD0, 0xD8, 0xE4),
+        status_border: rgb(0xC8, 0xC8, 0xC8),
+    };
+
+    pub const DARK: Palette = Palette {
+        back: rgb(0x1E, 0x1E, 0x1E),
+        text: rgb(0xD4, 0xD4, 0xD4),
+        block: rgb(0xC8, 0xC8, 0xC8),
+        link: rgb(0x6C, 0xB4, 0xFF),
+        selection: rgb(0x26, 0x4F, 0x78),
+        status_back: rgb(0x2B, 0x2B, 0x2B),
+        status_text: rgb(0xE0, 0xE0, 0xE0),
+        status_active: rgb(0x3F, 0x4A, 0x5A),
+        status_border: rgb(0x3A, 0x3A, 0x3A),
+    };
+
+    fn slot(&mut self, i: usize) -> &mut Color {
+        match i {
+            0 => &mut self.back,
+            1 => &mut self.text,
+            2 => &mut self.block,
+            3 => &mut self.link,
+            4 => &mut self.selection,
+            5 => &mut self.status_back,
+            6 => &mut self.status_text,
+            7 => &mut self.status_active,
+            _ => &mut self.status_border,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FontSpec {
+    pub face: String,
+    /// Size in points. 0 = automatic (only for the rendered text font).
+    pub size: i32,
+}
+
+#[derive(Clone, Debug)]
+pub struct Settings {
+    pub mode: ViewMode,
+    /// Index in CHARSETS.
+    pub charset: usize,
+    pub theme: ThemeChoice,
+    pub light: Palette,
+    pub dark: Palette,
+    pub classic_font: FontSpec,
+    pub rendered_font: FontSpec,
+    pub status_font: FontSpec,
+    /// Size of one character cell in rendered mode, in pixels at 96 DPI.
+    pub block_width: i32,
+    pub block_height: i32,
+}
+
+impl Default for Settings {
+    fn default() -> Settings {
+        Settings {
+            mode: ViewMode::Rendered,
+            charset: 0,
+            theme: ThemeChoice::Tc,
+            light: Palette::LIGHT,
+            dark: Palette::DARK,
+            classic_font: FontSpec { face: "Consolas".into(), size: 10 },
+            rendered_font: FontSpec { face: "Consolas".into(), size: 0 },
+            status_font: FontSpec { face: "Segoe UI".into(), size: 9 },
+            block_width: 7,
+            block_height: 12,
+        }
+    }
+}
+
+impl Settings {
+    /// Build settings from a key lookup. Unknown or bad values fall back to defaults.
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Settings {
+        let mut s = Settings::default();
+        let int = |key: &str, min: i32, max: i32| -> Option<i32> {
+            get(key)
+                .and_then(|v| v.trim().parse::<i32>().ok())
+                .filter(|v| (min..=max).contains(v))
+        };
+
+        if let Some(m) = get(KEY_MODE).and_then(|v| ViewMode::parse(&v)) {
+            s.mode = m;
+        }
+        if let Some(c) = get(KEY_CHARSET).and_then(|v| charset_index(&v)) {
+            s.charset = c;
+        }
+        if let Some(t) = get(KEY_THEME).and_then(|v| ThemeChoice::parse(&v)) {
+            s.theme = t;
+        }
+
+        for (prefix, palette) in [("Light", &mut s.light), ("Dark", &mut s.dark)] {
+            for (i, suffix) in PALETTE_KEYS.iter().enumerate() {
+                if let Some(c) = get(&format!("{prefix}{suffix}")).and_then(|v| parse_color(&v)) {
+                    *palette.slot(i) = c;
+                }
+            }
+        }
+
+        for (prefix, font) in [
+            ("ClassicFont", &mut s.classic_font),
+            ("RenderedFont", &mut s.rendered_font),
+            ("StatusFont", &mut s.status_font),
+        ] {
+            if let Some(face) = get(prefix).map(|v| v.trim().to_string()).filter(|v| !v.is_empty() && v.len() < 32) {
+                font.face = face;
+            }
+            if let Some(size) = int(&format!("{prefix}Size"), 0, 72) {
+                font.size = size;
+            }
+        }
+        if s.classic_font.size == 0 {
+            s.classic_font.size = 10;
+        }
+        if s.status_font.size == 0 {
+            s.status_font.size = 9;
+        }
+
+        if let Some(v) = int("BlockWidth", 2, 64) {
+            s.block_width = v;
+        }
+        if let Some(v) = int("BlockHeight", 2, 128) {
+            s.block_height = v;
+        }
+        s
+    }
+
+    pub fn palette(&self, dark: bool) -> Palette {
+        if dark { self.dark } else { self.light }
+    }
+}
+
+/// Value of the TC key [Configuration] DarkMode: 0 = light, 1 = as in Windows, 2 = dark.
+pub fn tc_dark_mode(dark_mode_value: Option<i32>, system_is_dark: impl FnOnce() -> bool) -> bool {
+    match dark_mode_value {
+        Some(2) => true,
+        Some(1) => system_is_dark(),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn settings(pairs: &[(&str, &str)]) -> Settings {
+        let map: HashMap<String, String> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        Settings::from_lookup(|k| map.get(k).cloned())
+    }
+
+    #[test]
+    fn defaults() {
+        let s = settings(&[]);
+        assert_eq!(s.mode, ViewMode::Rendered);
+        assert_eq!(s.charset, 0);
+        assert_eq!(s.theme, ThemeChoice::Tc);
+        assert_eq!(s.light, Palette::LIGHT);
+    }
+
+    #[test]
+    fn parse_values() {
+        let s = settings(&[
+            ("Mode", "Classic"),
+            ("Charset", "UTF-8"),
+            ("Theme", "dark"),
+            ("DarkBack", "#102030"),
+            ("LightText", "bad"),
+            ("ClassicFont", "Lucida Console"),
+            ("ClassicFontSize", "12"),
+            ("BlockWidth", "8"),
+            ("BlockHeight", "1000"),
+        ]);
+        assert_eq!(s.mode, ViewMode::Classic);
+        assert_eq!(CHARSETS[s.charset].0, "utf-8");
+        assert_eq!(s.theme, ThemeChoice::Dark);
+        assert_eq!(s.dark.back, rgb(0x10, 0x20, 0x30));
+        assert_eq!(s.light.text, Palette::LIGHT.text);
+        assert_eq!(s.classic_font, FontSpec { face: "Lucida Console".into(), size: 12 });
+        assert_eq!(s.block_width, 8);
+        assert_eq!(s.block_height, 12);
+    }
+
+    #[test]
+    fn colors() {
+        assert_eq!(parse_color("#FF0000"), Some(0x0000FF));
+        assert_eq!(parse_color("00ff00"), Some(0x00FF00));
+        assert_eq!(parse_color("#12345"), None);
+        assert_eq!(mix(rgb(0, 0, 0), rgb(255, 255, 255), 255), rgb(255, 255, 255));
+        assert_eq!(mix(rgb(0, 0, 0), rgb(255, 255, 255), 0), 0);
+    }
+
+    #[test]
+    fn tc_dark() {
+        assert!(!tc_dark_mode(Some(0), || true));
+        assert!(tc_dark_mode(Some(1), || true));
+        assert!(!tc_dark_mode(Some(1), || false));
+        assert!(tc_dark_mode(Some(2), || false));
+        assert!(!tc_dark_mode(None, || true));
+    }
+}

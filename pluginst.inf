@@ -1,0 +1,5 @@
+[plugininstall]
+description=NFOLister: NFO and DIZ viewer
+type=wlx
+file=NFOLister.wlx
+defaultdir=NFOLister
