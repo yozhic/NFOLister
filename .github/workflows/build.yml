@@ -56,7 +56,14 @@ jobs:
             }
           }
 
+      - name: Get current date and time
+        id: getdate
+        shell: bash
+        run: |
+          get_date=$(date +"%Y%m%d_%H%M")
+          echo "current_date_time=$get_date" >> "$GITHUB_OUTPUT"
+
       - uses: actions/upload-artifact@v7
         with:
-          name: NFOLister
+          name: "NFOLister-bin-${{ steps.getdate.outputs.current_date_time }}"
           path: dist/*
