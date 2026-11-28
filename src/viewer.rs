@@ -18,7 +18,10 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use crate::config::{CHARSETS, Color, KEY_CHARSET, KEY_MODE, Palette, Settings, ThemeChoice, ViewMode, mix};
+use crate::config::{
+    CHARSETS, Color, KEY_CHARSET, KEY_MODE, KEY_ZOOM, Palette, Settings, ThemeChoice, ViewMode, ZOOM_DEFAULT, ZOOM_STEPS, mix,
+};
+use crate::keyhook;
 use crate::glow::Mask;
 use crate::ini::{self, Store};
 use crate::plugin::*;
@@ -29,20 +32,39 @@ const CLASS_NAME: &str = "NFOListerWindow";
 const MK_SHIFT_FLAG: u32 = 0x0004;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const MK_CONTROL_FLAG: u32 = 0x0008;
-/// Zoom steps in percent (Ctrl + wheel, Ctrl + plus / minus, Ctrl + 0 = 100 %).
-const ZOOM_STEPS: &[i32] = &[30, 50, 67, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300, 400];
-const ZOOM_DEFAULT: usize = 5;
+const ZOOM_CLASS_NAME: &str = "NFOListerZoomPopup";
 // Context menu commands.
 const CMD_COPY: usize = 1;
-const CMD_SELECT_ALL: usize = 2;
-const CMD_COPY_LINK: usize = 3;
+const CMD_SELECT_ALL_TEXT: usize = 2;
+const CMD_SELECT_ALL: usize = 3;
+const CMD_COPY_LINK: usize = 4;
 static LIVE_WINDOWS: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StatusItem {
     Rendered,
     Classic,
+    Zoom,
     Charset,
+}
+
+/// What is selected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SelMode {
+    /// Mouse, search, Ctrl+Shift+A: characters from sel_a to sel_b, text and blocks.
+    Stream,
+    /// Ctrl+A: all text, no blocks.
+    AllText,
+    /// Triple click: the text of one line, no blocks.
+    RowText(usize),
+}
+
+/// Parts of the zoom popup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ZoomPart {
+    Minus,
+    Track,
+    Plus,
 }
 
 /// Work that must run after the borrow of the viewer ends, because it sends
@@ -50,6 +72,8 @@ enum StatusItem {
 enum Deferred {
     None,
     CharsetMenu(i32, i32),
+    /// Screen rectangle of the zoom item.
+    ZoomPopup(RECT),
     /// Screen point, link under the mouse.
     ContextMenu(i32, i32, Option<String>),
     OpenUrl(String),
@@ -113,8 +137,12 @@ struct Viewer {
     zoom_rest: i32,
     /// Index in ZOOM_STEPS.
     zoom: usize,
-    /// Selection made by Select All: only text is highlighted and copied, no blocks.
-    text_only: bool,
+    sel_mode: SelMode,
+    /// Time and point of the last double click (for the triple click).
+    last_dblclk: Option<(u32, i32, i32)>,
+    zoom_popup: HWND,
+    zoom_drag: bool,
+    zoom_hover: Option<ZoomPart>,
 
     sel_a: Pos,
     sel_b: Pos,
@@ -262,6 +290,24 @@ fn block_rect(shape: &Shape, x: i32, y: i32, cw: i32, ch: i32) -> Option<(RECT, 
 /// Share of the block colour for each density (see block_rect).
 const DENSITY: [u32; 4] = [255, 64, 128, 192];
 
+/// Brushes for the block densities: `block` mixed into `back`.
+fn block_brushes(back: Color, block: Color) -> [HBRUSH; 4] {
+    unsafe {
+        [
+            CreateSolidBrush(block),
+            CreateSolidBrush(mix(back, block, DENSITY[1])),
+            CreateSolidBrush(mix(back, block, DENSITY[2])),
+            CreateSolidBrush(mix(back, block, DENSITY[3])),
+        ]
+    }
+}
+
+fn delete_brushes(brushes: [HBRUSH; 4]) {
+    for b in brushes {
+        unsafe { DeleteObject(b) };
+    }
+}
+
 fn safe_url(url: &str) -> bool {
     let u = url.to_ascii_lowercase();
     ["http://", "https://", "ftp://", "mailto:"].iter().any(|p| u.starts_with(p))
@@ -274,7 +320,7 @@ fn ensure_class() -> bool {
     let name = wide(CLASS_NAME);
     let wc = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        style: 0,
+        style: CS_DBLCLKS,
         lpfnWndProc: Some(wnd_proc),
         cbClsExtra: 0,
         cbWndExtra: std::mem::size_of::<usize>() as i32,
@@ -286,15 +332,30 @@ fn ensure_class() -> bool {
         lpszClassName: name.as_ptr(),
         hIconSm: std::ptr::null_mut(),
     };
-    let atom = unsafe { RegisterClassExW(&wc) };
+    let ok = |atom: u16| atom != 0 || unsafe { windows_sys::Win32::Foundation::GetLastError() } == 1410;
     // ERROR_CLASS_ALREADY_EXISTS (1410) is fine: another Lister window is open.
-    atom != 0 || unsafe { windows_sys::Win32::Foundation::GetLastError() } == 1410
+    if !ok(unsafe { RegisterClassExW(&wc) }) {
+        return false;
+    }
+    let zname = wide(ZOOM_CLASS_NAME);
+    let zc = WNDCLASSEXW {
+        style: CS_DROPSHADOW,
+        lpfnWndProc: Some(zoom_wnd_proc),
+        lpszClassName: zname.as_ptr(),
+        hCursor: unsafe { LoadCursorW(std::ptr::null_mut(), IDC_ARROW) },
+        ..wc
+    };
+    ok(unsafe { RegisterClassExW(&zc) })
 }
 
 fn release_class() {
     if LIVE_WINDOWS.fetch_sub(1, Ordering::SeqCst) == 1 {
         let name = wide(CLASS_NAME);
-        unsafe { UnregisterClassW(name.as_ptr(), ini::module_handle()) };
+        let zname = wide(ZOOM_CLASS_NAME);
+        unsafe {
+            UnregisterClassW(name.as_ptr(), ini::module_handle());
+            UnregisterClassW(zname.as_ptr(), ini::module_handle());
+        }
     }
 }
 
@@ -345,6 +406,7 @@ pub fn create(parent: HWND, path: &Path, show_flags: i32) -> Option<HWND> {
         return None;
     }
     LIVE_WINDOWS.fetch_add(1, Ordering::SeqCst);
+    keyhook::add();
 
     let sb_class = wide("SCROLLBAR");
     let make_bar = |style: i32| unsafe {
@@ -367,6 +429,7 @@ pub fn create(parent: HWND, path: &Path, show_flags: i32) -> Option<HWND> {
     let hbar = make_bar(SBS_HORZ);
 
     let dpi = screen_dpi();
+    let zoom = settings.zoom;
     let dark = resolve_dark(&settings, show_flags);
     let mut v = Box::new(Viewer {
         hwnd,
@@ -401,8 +464,12 @@ pub fn create(parent: HWND, path: &Path, show_flags: i32) -> Option<HWND> {
         view: rect(0, 0, 0, 0),
         wheel_rest: 0,
         zoom_rest: 0,
-        zoom: ZOOM_DEFAULT,
-        text_only: false,
+        zoom,
+        sel_mode: SelMode::Stream,
+        last_dblclk: None,
+        zoom_popup: std::ptr::null_mut(),
+        zoom_drag: false,
+        zoom_hover: None,
         sel_a: Pos::default(),
         sel_b: Pos::default(),
         selecting: false,
@@ -448,7 +515,28 @@ pub fn close(hwnd: HWND) {
         return;
     }
     unsafe { DestroyWindow(hwnd) };
+    keyhook::remove();
     release_class();
+}
+
+/// Called by the keyboard hook for every key press in the thread.
+/// Returns true if the key was used and must not reach Lister / Total Commander.
+pub fn hook_key(vk: u16) -> bool {
+    let focus = unsafe { GetFocus() };
+    let Some(v) = viewer_of(focus) else { return false };
+    if vk == VK_ESCAPE && !v.zoom_popup.is_null() {
+        let p = v.zoom_popup;
+        unsafe { DestroyWindow(p) };
+        return true;
+    }
+    let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
+    let alt = unsafe { GetKeyState(VK_MENU as i32) } < 0;
+    if !ctrl || alt {
+        // Alt+Ctrl is AltGr on many layouts: leave it alone.
+        return false;
+    }
+    let shift = unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
+    v.hotkey(vk, shift)
 }
 
 pub fn search(hwnd: HWND, needle: &str, params: i32) -> bool {
@@ -468,7 +556,7 @@ pub fn search(hwnd: HWND, needle: &str, params: i32) -> bool {
             v.last_hit = Some(hit);
             v.sel_a = hit.start;
             v.sel_b = hit.end();
-            v.text_only = false;
+            v.sel_mode = SelMode::Stream;
             v.ensure_visible(hit.start, hit.end());
             v.invalidate();
             true
@@ -481,7 +569,7 @@ pub fn command(hwnd: HWND, cmd: i32, param: i32) -> bool {
     let Some(v) = viewer_of(hwnd) else { return false };
     match cmd {
         LC_COPY => v.copy_selection(),
-        LC_SELECTALL => v.select_all(),
+        LC_SELECTALL => v.select_all_text(),
         LC_SETPERCENT => {
             let max_top = (v.content_size().1 - v.view_h()).max(0);
             v.scroll_to(v.left, max_top * param.clamp(0, 100) / 100);
@@ -541,6 +629,7 @@ impl Viewer {
         // Keep the first visible line.
         let row = self.top / self.cell().1.max(1);
         self.zoom = zoom;
+        self.store.set(KEY_ZOOM, &ZOOM_STEPS[zoom].to_string());
         self.make_fonts();
         self.top = row * self.cell().1;
         self.layout();
@@ -552,15 +641,39 @@ impl Viewer {
         self.set_zoom(z as usize);
     }
 
+    /// Ctrl+A: all text without blocks.
+    fn select_all_text(&mut self) {
+        self.sel_a = Pos::default();
+        self.sel_b = textops::end_pos(&self.lines);
+        self.sel_mode = SelMode::AllText;
+        self.invalidate();
+    }
+
+    /// Ctrl+Shift+A: everything, text and blocks.
     fn select_all(&mut self) {
         self.sel_a = Pos::default();
         self.sel_b = textops::end_pos(&self.lines);
-        self.text_only = true;
+        self.sel_mode = SelMode::Stream;
         self.invalidate();
     }
 
     fn has_selection(&self) -> bool {
-        self.sel_a != self.sel_b
+        self.sel_mode != SelMode::Stream || self.sel_a != self.sel_b
+    }
+
+    /// Ctrl shortcuts. Called from the keyboard hook (before Lister and TC see the
+    /// key) and from WM_KEYDOWN. Returns true if the key was used.
+    fn hotkey(&mut self, vk: u16, shift: bool) -> bool {
+        match vk {
+            0x41 if shift => self.select_all(),
+            0x41 => self.select_all_text(),
+            0x43 | VK_INSERT if !shift => self.copy_selection(),
+            VK_OEM_PLUS | VK_ADD => self.zoom_by(1),
+            VK_OEM_MINUS | VK_SUBTRACT => self.zoom_by(-1),
+            0x30 | VK_NUMPAD0 => self.set_zoom(ZOOM_DEFAULT),
+            _ => return false,
+        }
+        true
     }
 
     /// Copy the character grid and the link spans out of the engine.
@@ -607,7 +720,7 @@ impl Viewer {
         self.left = 0;
         self.sel_a = Pos::default();
         self.sel_b = Pos::default();
-        self.text_only = false;
+        self.sel_mode = SelMode::Stream;
         self.last_hit = None;
         self.last_percent = -1;
         self.layout();
@@ -805,10 +918,10 @@ impl Viewer {
     }
 
     fn copy_selection(&self) {
-        let text = if self.text_only {
-            textops::text_only(&self.lines)
-        } else {
-            textops::selection_text(&self.lines, self.sel_a, self.sel_b)
+        let text = match self.sel_mode {
+            SelMode::AllText => textops::text_only(&self.lines),
+            SelMode::RowText(row) => self.lines.get(row).map(|l| textops::row_text(l)).unwrap_or_default(),
+            SelMode::Stream => textops::selection_text(&self.lines, self.sel_a, self.sel_b),
         };
         self.copy_text(&text);
     }
@@ -897,11 +1010,11 @@ impl Viewer {
                 if self.mode == ViewMode::Rendered && self.settings.glow {
                     self.paint_glow(mem);
                 }
-                self.paint_selection(mem);
                 match self.mode {
                     ViewMode::Classic => self.paint_classic(mem),
                     ViewMode::Rendered => self.paint_rendered(mem),
                 }
+                self.paint_selection(mem);
             }
             RestoreDC(mem, save);
 
@@ -940,29 +1053,66 @@ impl Viewer {
         self.margin() - self.top + row as i32 * self.cell().1
     }
 
-    fn paint_selection(&self, dc: HDC) {
+    /// Selected cells, row by row, as client rectangles.
+    fn selection_rects(&self) -> Vec<(usize, RECT)> {
         let (first, last) = self.visible_rows();
         let (cw, ch) = self.cell();
-        for row in first..last {
-            if self.text_only {
-                let y = self.cell_y(row);
-                for (c0, c1) in textops::text_spans(&self.lines[row]) {
-                    let r = rect(self.cell_x(c0), y, self.cell_x(c1), y + ch);
-                    fill(dc, &r, self.pal.selection);
-                }
-                continue;
+        let mut out = Vec::new();
+        let spans = |row: usize, out: &mut Vec<(usize, RECT)>| {
+            let y = self.cell_y(row);
+            for (c0, c1) in textops::text_spans(&self.lines[row]) {
+                out.push((row, rect(self.cell_x(c0), y, self.cell_x(c1), y + ch)));
             }
-            if let Some((c0, c1)) = textops::row_range(self.sel_a, self.sel_b, row) {
-                let len = self.lines[row].len();
-                // A selected line break is shown as one extra cell.
-                let c1 = if c1 == usize::MAX { len + 1 } else { c1.min(len) };
-                if c1 <= c0 {
-                    continue;
+        };
+        match self.sel_mode {
+            SelMode::AllText => (first..last).for_each(|row| spans(row, &mut out)),
+            SelMode::RowText(row) => {
+                if (first..last).contains(&row) {
+                    spans(row, &mut out);
                 }
-                let y = self.cell_y(row);
-                let r = rect(self.cell_x(c0), y, self.cell_x(c0) + (c1 - c0) as i32 * cw, y + ch);
-                fill(dc, &r, self.pal.selection);
             }
+            SelMode::Stream => {
+                for row in first..last {
+                    if let Some((c0, c1)) = textops::row_range(self.sel_a, self.sel_b, row) {
+                        let len = self.lines[row].len();
+                        // A selected line break is shown as one extra cell.
+                        let c1 = if c1 == usize::MAX { len + 1 } else { c1.min(len) };
+                        if c1 > c0 {
+                            let y = self.cell_y(row);
+                            out.push((row, rect(self.cell_x(c0), y, self.cell_x(c0) + (c1 - c0) as i32 * cw, y + ch)));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Selection on top of the drawn text: inside each selected rectangle,
+    /// SelectionBack background and the row drawn again in SelectionText colour.
+    fn paint_selection(&self, dc: HDC) {
+        let rects = self.selection_rects();
+        if rects.is_empty() {
+            return;
+        }
+        let p = &self.pal;
+        unsafe {
+            let brushes = block_brushes(p.selection_back, p.selection_text);
+            for (row, r) in rects {
+                let save = SaveDC(dc);
+                IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
+                fill(dc, &r, p.selection_back);
+                match self.mode {
+                    ViewMode::Classic => self.draw_classic_row(dc, row, p.selection_text, p.selection_text),
+                    ViewMode::Rendered => {
+                        if let Some(line) = self.rendered_line(row) {
+                            self.draw_rendered_line(dc, line, &brushes, p.selection_text, p.selection_text);
+                        }
+                    }
+                }
+                RestoreDC(dc, save);
+            }
+            delete_brushes(brushes);
         }
     }
 
@@ -988,30 +1138,73 @@ impl Viewer {
 
     fn paint_classic(&self, dc: HDC) {
         let (first, last) = self.visible_rows();
+        for row in first..last {
+            self.draw_classic_row(dc, row, self.pal.text, self.pal.link);
+        }
+    }
+
+    /// One line in classic mode: text runs and link runs (link font).
+    fn draw_classic_row(&self, dc: HDC, row: usize, text: Color, link: Color) {
+        let line = &self.lines[row];
         unsafe {
             let old = SelectObject(dc, self.fonts.classic);
-            for row in first..last {
-                let line = &self.lines[row];
-                // Split the line into normal text and link runs.
-                let mut col = 0usize;
-                let mut spans: Vec<&LinkSpan> = self.links.iter().filter(|l| l.row == row).collect();
-                spans.sort_by_key(|l| l.c0);
-                for span in spans {
-                    let c0 = span.c0.min(line.len());
-                    let c1 = span.c1.min(line.len());
-                    if c0 > col {
-                        self.draw_run(dc, row, col, &line[col..c0], self.pal.text);
-                    }
-                    if c1 > c0 {
-                        SelectObject(dc, self.fonts.classic_link);
-                        self.draw_run(dc, row, c0, &line[c0..c1], self.pal.link);
-                        SelectObject(dc, self.fonts.classic);
-                    }
-                    col = col.max(c1);
+            let mut col = 0usize;
+            let mut spans: Vec<&LinkSpan> = self.links.iter().filter(|l| l.row == row).collect();
+            spans.sort_by_key(|l| l.c0);
+            for span in spans {
+                let c0 = span.c0.min(line.len());
+                let c1 = span.c1.min(line.len());
+                if c0 > col {
+                    self.draw_run(dc, row, col, &line[col..c0], text);
                 }
-                if col < line.len() {
-                    self.draw_run(dc, row, col, &line[col..], self.pal.text);
+                if c1 > c0 {
+                    SelectObject(dc, self.fonts.classic_link);
+                    self.draw_run(dc, row, c0, &line[c0..c1], link);
+                    SelectObject(dc, self.fonts.classic);
                 }
+                col = col.max(c1);
+            }
+            if col < line.len() {
+                self.draw_run(dc, row, col, &line[col..], text);
+            }
+            SelectObject(dc, old);
+        }
+    }
+
+    fn rendered_line(&self, row: usize) -> Option<&infekt_core::nfo_renderer_grid::NfoRendererLine> {
+        let grid = self.nfo.get_renderer_grid()?;
+        grid.lines.binary_search_by_key(&row, |l| l.row).ok().map(|i| &grid.lines[i])
+    }
+
+    /// One line in rendered mode: blocks, text, links.
+    fn draw_rendered_line(
+        &self,
+        dc: HDC,
+        line: &infekt_core::nfo_renderer_grid::NfoRendererLine,
+        brushes: &[HBRUSH; 4],
+        text: Color,
+        link: Color,
+    ) {
+        let (cw, ch) = self.cell();
+        let y = self.cell_y(line.row);
+        unsafe {
+            for group in &line.block_groups {
+                for (i, shape) in group.blocks.iter().enumerate() {
+                    let x = self.cell_x(group.col + i);
+                    if let Some((r, density)) = block_rect(shape, x, y, cw, ch) {
+                        FillRect(dc, &r, brushes[density]);
+                    }
+                }
+            }
+            let old = SelectObject(dc, self.fonts.rendered);
+            for t in &line.text_flights {
+                let chars: Vec<char> = t.text.chars().collect();
+                self.draw_run(dc, line.row, t.col, &chars, text);
+            }
+            SelectObject(dc, self.fonts.rendered_link);
+            for l in &line.links {
+                let chars: Vec<char> = l.text.chars().collect();
+                self.draw_run(dc, line.row, l.col, &chars, link);
             }
             SelectObject(dc, old);
         }
@@ -1020,47 +1213,13 @@ impl Viewer {
     fn paint_rendered(&self, dc: HDC) {
         let Some(grid) = self.nfo.get_renderer_grid() else { return };
         let (first, last) = self.visible_rows();
-        let (cw, ch) = self.cell();
         let p = &self.pal;
-        unsafe {
-            let brushes = [
-                CreateSolidBrush(p.block),
-                CreateSolidBrush(mix(p.back, p.block, DENSITY[1])),
-                CreateSolidBrush(mix(p.back, p.block, DENSITY[2])),
-                CreateSolidBrush(mix(p.back, p.block, DENSITY[3])),
-            ];
-            let start = grid.lines.partition_point(|l| l.row < first);
-            for line in grid.lines[start..].iter().take_while(|l| l.row < last) {
-                let y = self.cell_y(line.row);
-                for group in &line.block_groups {
-                    for (i, shape) in group.blocks.iter().enumerate() {
-                        let x = self.cell_x(group.col + i);
-                        if let Some((r, density)) = block_rect(shape, x, y, cw, ch) {
-                            FillRect(dc, &r, brushes[density]);
-                        }
-                    }
-                }
-            }
-            for b in brushes {
-                DeleteObject(b);
-            }
-
-            let old = SelectObject(dc, self.fonts.rendered);
-            for line in grid.lines[start..].iter().take_while(|l| l.row < last) {
-                for t in &line.text_flights {
-                    let chars: Vec<char> = t.text.chars().collect();
-                    self.draw_run(dc, line.row, t.col, &chars, p.text);
-                }
-            }
-            SelectObject(dc, self.fonts.rendered_link);
-            for line in grid.lines[start..].iter().take_while(|l| l.row < last) {
-                for l in &line.links {
-                    let chars: Vec<char> = l.text.chars().collect();
-                    self.draw_run(dc, line.row, l.col, &chars, p.link);
-                }
-            }
-            SelectObject(dc, old);
+        let brushes = block_brushes(p.back, p.block);
+        let start = grid.lines.partition_point(|l| l.row < first);
+        for line in grid.lines[start..].iter().take_while(|l| l.row < last) {
+            self.draw_rendered_line(dc, line, &brushes, p.text, p.link);
         }
+        delete_brushes(brushes);
     }
 
     /// Glow under the blocks: block mask of the visible area (plus the radius
@@ -1179,10 +1338,11 @@ impl Viewer {
             let mut items: Vec<(RECT, StatusItem)> = Vec::new();
             let mut item_box = |dc: HDC, r: RECT, item: StatusItem, label: &str, active: bool, align: u32| {
                 if active {
-                    fill(dc, &r, p.status_active);
+                    fill(dc, &r, p.status_active_back);
                 } else if hover == Some(item) {
-                    fill(dc, &r, mix(p.status_back, p.status_active, 140));
+                    fill(dc, &r, mix(p.status_back, p.status_active_back, 140));
                 }
+                SetTextColor(dc, if active { p.status_active_text } else { p.status_text });
                 draw_text(dc, label, &r, align | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                 items.push((r, item));
             };
@@ -1198,12 +1358,21 @@ impl Viewer {
                 x += w + gap;
             }
 
-            // Right: charset.
+            // Right: zoom, then charset.
             let label = format!("{}  \u{25BE}", self.charset_label());
             let w = text_width(dc, &label) + pad * 2;
             let right = sr.right - gap;
             let left = (right - w).max(x + pad);
             item_box(dc, rect(left, top, right, bottom), StatusItem::Charset, &label, false, DT_CENTER);
+
+            let zl = format!("{} %", ZOOM_STEPS[self.zoom]);
+            // Fixed width (widest value) so the item does not jump while zooming.
+            let zw = text_width(dc, "400 %") + pad * 2;
+            let zr = left - gap;
+            let popup_open = !self.zoom_popup.is_null();
+            if zr - zw > x + pad {
+                item_box(dc, rect(zr - zw, top, zr, bottom), StatusItem::Zoom, &zl, popup_open, DT_CENTER);
+            }
             self.status_items = items;
             SelectObject(dc, old);
         }
@@ -1290,11 +1459,10 @@ impl Viewer {
             VK_END => self.scroll_to(0, i32::MAX / 2),
             VK_LEFT => self.scroll_to(self.left - cw * 4, self.top),
             VK_RIGHT => self.scroll_to(self.left + cw * 4, self.top),
-            0x41 if ctrl => self.select_all(),
-            0x43 | VK_INSERT if ctrl => self.copy_selection(),
-            VK_OEM_PLUS | VK_ADD if ctrl => self.zoom_by(1),
-            VK_OEM_MINUS | VK_SUBTRACT if ctrl => self.zoom_by(-1),
-            0x30 | VK_NUMPAD0 if ctrl => self.set_zoom(ZOOM_DEFAULT),
+            _ if ctrl => {
+                let shift = unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
+                self.hotkey(vk, shift);
+            }
             _ => {}
         }
     }
@@ -1310,14 +1478,43 @@ impl Viewer {
                     unsafe { ClientToScreen(self.hwnd, &mut pt) };
                     return Deferred::CharsetMenu(pt.x, pt.y);
                 }
+                StatusItem::Zoom => {
+                    if !self.zoom_popup.is_null() {
+                        return Deferred::None;
+                    }
+                    let r = self.status_items.iter().find(|(_, i)| *i == item).map(|(r, _)| *r).unwrap();
+                    let mut a = POINT { x: r.left, y: r.top };
+                    let mut b = POINT { x: r.right, y: r.bottom };
+                    unsafe {
+                        ClientToScreen(self.hwnd, &mut a);
+                        ClientToScreen(self.hwnd, &mut b);
+                    }
+                    return Deferred::ZoomPopup(rect(a.x, a.y, b.x, b.y));
+                }
             }
             return Deferred::None;
         }
         if in_rect(&self.view, x, y) {
+            // Third click soon after a double click at the same place: the line text.
+            if let Some((t, px, py)) = self.last_dblclk.take() {
+                let now = unsafe { GetMessageTime() } as u32;
+                let (dx, dy) = unsafe { (GetSystemMetrics(SM_CXDOUBLECLK), GetSystemMetrics(SM_CYDOUBLECLK)) };
+                if now.wrapping_sub(t) <= unsafe { GetDoubleClickTime() } && (x - px).abs() <= dx && (y - py).abs() <= dy {
+                    if let Some((row, _)) = self.cell_at(x, y) {
+                        if row < self.lines.len() && !textops::text_spans(&self.lines[row]).is_empty() {
+                            self.sel_mode = SelMode::RowText(row);
+                            self.sel_a = Pos::new(row, 0);
+                            self.sel_b = Pos::new(row, self.lines[row].len());
+                            self.invalidate();
+                            return Deferred::None;
+                        }
+                    }
+                }
+            }
             let pos = self.pos_at(x, y);
             self.sel_a = pos;
             self.sel_b = pos;
-            self.text_only = false;
+            self.sel_mode = SelMode::Stream;
             self.selecting = true;
             self.press_link = self.link_at(x, y);
             self.invalidate();
@@ -1382,6 +1579,20 @@ impl Viewer {
             }
         }
         Deferred::None
+    }
+
+    /// Double click: select the word under the mouse.
+    fn on_double_click(&mut self, x: i32, y: i32) {
+        self.selecting = false;
+        let Some((row, col)) = self.cell_at(x, y) else { return };
+        let Some(line) = self.lines.get(row) else { return };
+        if let Some((a, b)) = textops::word_at(line, col) {
+            self.sel_mode = SelMode::Stream;
+            self.sel_a = Pos::new(row, a);
+            self.sel_b = Pos::new(row, b);
+            self.invalidate();
+        }
+        self.last_dblclk = Some((unsafe { GetMessageTime() } as u32, x, y));
     }
 
     /// Grid cell (row, col) under a client point, if inside the text area.
@@ -1450,9 +1661,11 @@ fn show_context_menu(hwnd: HWND, x: i32, y: i32, link: Option<String>) {
             return;
         }
         let copy = wide("Copy\tCtrl+C");
-        let all = wide("Select All\tCtrl+A");
+        let all_text = wide("Select All Text\tCtrl+A");
+        let all = wide("Select All\tCtrl+Shift+A");
         let copy_link = wide("Copy shortcut");
         AppendMenuW(menu, MF_STRING | if has_selection { 0 } else { MF_GRAYED }, CMD_COPY, copy.as_ptr());
+        AppendMenuW(menu, MF_STRING, CMD_SELECT_ALL_TEXT, all_text.as_ptr());
         AppendMenuW(menu, MF_STRING, CMD_SELECT_ALL, all.as_ptr());
         if link.is_some() {
             AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
@@ -1471,6 +1684,7 @@ fn show_context_menu(hwnd: HWND, x: i32, y: i32, link: Option<String>) {
         let Some(v) = viewer_of(hwnd) else { return };
         match cmd as usize {
             CMD_COPY => v.copy_selection(),
+            CMD_SELECT_ALL_TEXT => v.select_all_text(),
             CMD_SELECT_ALL => v.select_all(),
             CMD_COPY_LINK => {
                 if let Some(url) = &link {
@@ -1525,6 +1739,212 @@ fn show_charset_menu(hwnd: HWND, x: i32, y: i32) {
 }
 
 // ---------------------------------------------------------------------------
+// Zoom popup: a horizontal slider [−] ——o—— [+] above the zoom item.
+// The popup keeps the mouse capture; a click outside or Esc closes it.
+
+fn open_zoom_popup(hwnd: HWND, item: RECT) {
+    let Some(v) = viewer_of(hwnd) else { return };
+    let w = scale(240, v.dpi);
+    let h = v.status_h + scale(4, v.dpi);
+    let x = (item.left + item.right) / 2 - w / 2;
+    let y = item.top - h - scale(2, v.dpi);
+    let name = wide(ZOOM_CLASS_NAME);
+    let popup = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            name.as_ptr(),
+            std::ptr::null(),
+            WS_POPUP,
+            x,
+            y,
+            w,
+            h,
+            hwnd,
+            std::ptr::null_mut(),
+            ini::module_handle(),
+            std::ptr::null(),
+        )
+    };
+    if popup.is_null() {
+        return;
+    }
+    unsafe { set_ptr(popup, hwnd as *mut Viewer) };
+    v.zoom_popup = popup;
+    v.zoom_drag = false;
+    v.zoom_hover = None;
+    v.invalidate();
+    unsafe {
+        ShowWindow(popup, SW_SHOWNOACTIVATE);
+        SetCapture(popup);
+    }
+}
+
+/// Owner viewer of a zoom popup (its HWND is stored in the extra bytes).
+fn popup_viewer(popup: HWND) -> Option<&'static mut Viewer> {
+    let owner = unsafe { get_ptr(popup) } as HWND;
+    viewer_of(owner)
+}
+
+struct ZoomLayout {
+    minus: RECT,
+    track: RECT,
+    plus: RECT,
+}
+
+fn zoom_layout(popup: HWND) -> ZoomLayout {
+    let mut c = rect(0, 0, 0, 0);
+    unsafe { GetClientRect(popup, &mut c) };
+    let h = c.bottom;
+    let pad = h / 4;
+    ZoomLayout {
+        minus: rect(0, 0, h, h),
+        track: rect(h + pad, 0, c.right - h - pad, h),
+        plus: rect(c.right - h, 0, c.right, h),
+    }
+}
+
+fn zoom_part_at(l: &ZoomLayout, x: i32, y: i32) -> Option<ZoomPart> {
+    if in_rect(&l.minus, x, y) {
+        Some(ZoomPart::Minus)
+    } else if in_rect(&l.plus, x, y) {
+        Some(ZoomPart::Plus)
+    } else if x >= l.track.left - 4 && x <= l.track.right + 4 && y >= 0 && y < l.track.bottom {
+        Some(ZoomPart::Track)
+    } else {
+        None
+    }
+}
+
+fn zoom_from_x(l: &ZoomLayout, x: i32) -> usize {
+    let n = ZOOM_STEPS.len() as i32 - 1;
+    let w = (l.track.right - l.track.left).max(1);
+    (((x - l.track.left) * n + w / 2) / w).clamp(0, n) as usize
+}
+
+fn paint_zoom_popup(popup: HWND, v: &Viewer, dc: HDC) {
+    let p = &v.pal;
+    let l = zoom_layout(popup);
+    let mut c = rect(0, 0, 0, 0);
+    unsafe {
+        GetClientRect(popup, &mut c);
+        fill(dc, &c, p.status_back);
+        // 1 px border.
+        fill(dc, &rect(0, 0, c.right, 1), p.status_border);
+        fill(dc, &rect(0, c.bottom - 1, c.right, c.bottom), p.status_border);
+        fill(dc, &rect(0, 0, 1, c.bottom), p.status_border);
+        fill(dc, &rect(c.right - 1, 0, c.right, c.bottom), p.status_border);
+
+        SetBkMode(dc, TRANSPARENT as _);
+        let old = SelectObject(dc, v.fonts.status);
+        for (part, r, label) in [(ZoomPart::Minus, l.minus, "\u{2212}"), (ZoomPart::Plus, l.plus, "+")] {
+            let inner = rect(r.left + 2, r.top + 2, r.right - 2, r.bottom - 2);
+            if v.zoom_hover == Some(part) {
+                fill(dc, &inner, mix(p.status_back, p.status_active_back, 140));
+            }
+            SetTextColor(dc, p.status_text);
+            draw_text(dc, label, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+        SelectObject(dc, old);
+
+        // Track with a tick for every step and a mark at 100 %.
+        let cy = (l.track.top + l.track.bottom) / 2;
+        let tw = l.track.right - l.track.left;
+        fill(dc, &rect(l.track.left, cy - 1, l.track.right, cy + 1), p.status_border);
+        let n = ZOOM_STEPS.len() as i32 - 1;
+        for i in 0..=n {
+            let x = l.track.left + tw * i / n;
+            let hgt = if i as usize == ZOOM_DEFAULT { 5 } else { 3 };
+            fill(dc, &rect(x, cy - hgt, x + 1, cy + hgt), p.status_border);
+        }
+        let x = l.track.left + tw * v.zoom as i32 / n;
+        let th = (c.bottom / 2).max(6);
+        let tw2 = (th / 3).max(3);
+        fill(dc, &rect(x - tw2, cy - th / 2, x + tw2 + 1, cy + th / 2), p.status_active_back);
+    }
+}
+
+unsafe extern "system" fn zoom_wnd_proc(popup: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match catch_unwind(AssertUnwindSafe(|| zoom_handle(popup, msg, lparam))) {
+        Ok(Some(r)) => r,
+        _ => unsafe { DefWindowProcW(popup, msg, wparam, lparam) },
+    }
+}
+
+fn zoom_handle(popup: HWND, msg: u32, lparam: LPARAM) -> Option<LRESULT> {
+    match msg {
+        WM_MOUSEACTIVATE => Some(MA_NOACTIVATE as LRESULT),
+        WM_ERASEBKGND => Some(1),
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = unsafe { std::mem::zeroed() };
+            let dc = unsafe { BeginPaint(popup, &mut ps) };
+            if let Some(v) = popup_viewer(popup) {
+                paint_zoom_popup(popup, v, dc);
+            }
+            unsafe { EndPaint(popup, &ps) };
+            Some(0)
+        }
+        WM_LBUTTONDOWN => {
+            let (x, y) = lparam_xy(lparam);
+            let l = zoom_layout(popup);
+            let v = popup_viewer(popup)?;
+            match zoom_part_at(&l, x, y) {
+                Some(ZoomPart::Minus) => v.zoom_by(-1),
+                Some(ZoomPart::Plus) => v.zoom_by(1),
+                Some(ZoomPart::Track) => {
+                    v.zoom_drag = true;
+                    v.set_zoom(zoom_from_x(&l, x));
+                }
+                None => {
+                    // Click outside: close.
+                    unsafe { DestroyWindow(popup) };
+                    return Some(0);
+                }
+            }
+            unsafe { InvalidateRect(popup, std::ptr::null(), 0) };
+            Some(0)
+        }
+        WM_MOUSEMOVE => {
+            let (x, y) = lparam_xy(lparam);
+            let l = zoom_layout(popup);
+            let v = popup_viewer(popup)?;
+            if v.zoom_drag {
+                v.set_zoom(zoom_from_x(&l, x));
+            }
+            let hover = zoom_part_at(&l, x, y);
+            if hover != v.zoom_hover || v.zoom_drag {
+                v.zoom_hover = hover;
+                unsafe { InvalidateRect(popup, std::ptr::null(), 0) };
+            }
+            Some(0)
+        }
+        WM_LBUTTONUP => {
+            if let Some(v) = popup_viewer(popup) {
+                v.zoom_drag = false;
+            }
+            Some(0)
+        }
+        WM_CAPTURECHANGED => {
+            // Lost the mouse (another window took it): close.
+            if lparam as HWND != popup {
+                unsafe { PostMessageW(popup, WM_CLOSE, 0, 0) };
+            }
+            Some(0)
+        }
+        WM_DESTROY => {
+            if let Some(v) = popup_viewer(popup) {
+                if v.zoom_popup == popup {
+                    v.zoom_popup = std::ptr::null_mut();
+                    v.zoom_drag = false;
+                    v.invalidate();
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Window procedure
 
 fn lparam_xy(lparam: LPARAM) -> (i32, i32) {
@@ -1537,6 +1957,7 @@ fn run_deferred(hwnd: HWND, d: Deferred) {
     match d {
         Deferred::None => {}
         Deferred::CharsetMenu(x, y) => show_charset_menu(hwnd, x, y),
+        Deferred::ZoomPopup(r) => open_zoom_popup(hwnd, r),
         Deferred::ContextMenu(x, y, link) => show_context_menu(hwnd, x, y, link),
         Deferred::OpenUrl(url) => {
             let op = wide("open");
@@ -1609,6 +2030,18 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
             };
             run_deferred(hwnd, d);
             Some(0)
+        }
+        WM_LBUTTONDBLCLK => {
+            let (x, y) = lparam_xy(lparam);
+            viewer_of(hwnd)?.on_double_click(x, y);
+            Some(0)
+        }
+        WM_DESTROY => {
+            let popup = viewer_of(hwnd).map(|v| v.zoom_popup).unwrap_or(std::ptr::null_mut());
+            if !popup.is_null() {
+                unsafe { DestroyWindow(popup) };
+            }
+            None
         }
         WM_MOUSEMOVE => {
             let (x, y) = lparam_xy(lparam);

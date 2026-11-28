@@ -9,6 +9,21 @@ pub const SECTION: &str = "NFOLister";
 pub const KEY_MODE: &str = "Mode";
 pub const KEY_CHARSET: &str = "Charset";
 pub const KEY_THEME: &str = "Theme";
+pub const KEY_ZOOM: &str = "Zoom";
+
+/// Zoom steps in percent.
+pub const ZOOM_STEPS: &[i32] = &[30, 50, 67, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300, 400];
+pub const ZOOM_DEFAULT: usize = 5;
+
+/// Index of the zoom step nearest to `percent`.
+pub fn zoom_index(percent: i32) -> usize {
+    ZOOM_STEPS
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, z)| (**z - percent).abs())
+        .map(|(i, _)| i)
+        .unwrap_or(ZOOM_DEFAULT)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewMode {
@@ -114,10 +129,12 @@ pub struct Palette {
     pub text: Color,
     pub block: Color,
     pub link: Color,
-    pub selection: Color,
+    pub selection_back: Color,
+    pub selection_text: Color,
     pub status_back: Color,
     pub status_text: Color,
-    pub status_active: Color,
+    pub status_active_back: Color,
+    pub status_active_text: Color,
     pub status_border: Color,
     pub glow: Color,
     /// Glow intensity: alpha of the CSS colour #RRGGBBAA.
@@ -130,10 +147,12 @@ pub const PALETTE_KEYS: &[&str] = &[
     "Text",
     "Block",
     "Link",
-    "Selection",
+    "SelectionBack",
+    "SelectionText",
     "StatusBack",
     "StatusText",
-    "StatusActive",
+    "StatusActiveBack",
+    "StatusActiveText",
     "StatusBorder",
 ];
 
@@ -143,10 +162,12 @@ impl Palette {
         text: rgb(0x00, 0x00, 0x00),
         block: rgb(0x20, 0x20, 0x20),
         link: rgb(0x06, 0x45, 0xAD),
-        selection: rgb(0xAD, 0xD6, 0xFF),
+        selection_back: rgb(0xAD, 0xD6, 0xFF),
+        selection_text: rgb(0x00, 0x00, 0x00),
         status_back: rgb(0xF0, 0xF0, 0xF0),
         status_text: rgb(0x1A, 0x1A, 0x1A),
-        status_active: rgb(0xD0, 0xD8, 0xE4),
+        status_active_back: rgb(0xD0, 0xD8, 0xE4),
+        status_active_text: rgb(0x00, 0x00, 0x00),
         status_border: rgb(0xC8, 0xC8, 0xC8),
         // iNFekt default blur colour: 50 % grey (crates/infekt/src/settings.rs:32).
         glow: rgb(0x80, 0x80, 0x80),
@@ -158,10 +179,12 @@ impl Palette {
         text: rgb(0xD4, 0xD4, 0xD4),
         block: rgb(0xC8, 0xC8, 0xC8),
         link: rgb(0x6C, 0xB4, 0xFF),
-        selection: rgb(0x26, 0x4F, 0x78),
+        selection_back: rgb(0x26, 0x4F, 0x78),
+        selection_text: rgb(0xFF, 0xFF, 0xFF),
         status_back: rgb(0x2B, 0x2B, 0x2B),
         status_text: rgb(0xE0, 0xE0, 0xE0),
-        status_active: rgb(0x3F, 0x4A, 0x5A),
+        status_active_back: rgb(0x3F, 0x4A, 0x5A),
+        status_active_text: rgb(0xFF, 0xFF, 0xFF),
         status_border: rgb(0x3A, 0x3A, 0x3A),
         glow: rgb(0x4A, 0x6A, 0x8A),
         glow_alpha: 0xFF,
@@ -173,10 +196,12 @@ impl Palette {
             1 => &mut self.text,
             2 => &mut self.block,
             3 => &mut self.link,
-            4 => &mut self.selection,
-            5 => &mut self.status_back,
-            6 => &mut self.status_text,
-            7 => &mut self.status_active,
+            4 => &mut self.selection_back,
+            5 => &mut self.selection_text,
+            6 => &mut self.status_back,
+            7 => &mut self.status_text,
+            8 => &mut self.status_active_back,
+            9 => &mut self.status_active_text,
             _ => &mut self.status_border,
         }
     }
@@ -207,6 +232,8 @@ pub struct Settings {
     pub glow: bool,
     /// Glow radius in pixels at 96 DPI.
     pub glow_radius: i32,
+    /// Index in ZOOM_STEPS.
+    pub zoom: usize,
     /// Underline links.
     pub link_underline: bool,
 }
@@ -227,6 +254,7 @@ impl Default for Settings {
             glow: true,
             // iNFekt default blur radius (crates/infekt/src/settings.rs:33).
             glow_radius: 15,
+            zoom: ZOOM_DEFAULT,
             link_underline: true,
         }
     }
@@ -253,6 +281,13 @@ impl Settings {
         }
 
         for (prefix, palette) in [("Light", &mut s.light), ("Dark", &mut s.dark)] {
+            // Names of 0.3.0 and earlier, still read (the new names win).
+            if let Some(c) = get(&format!("{prefix}Selection")).and_then(|v| parse_color(&v)) {
+                palette.selection_back = c;
+            }
+            if let Some(c) = get(&format!("{prefix}StatusActive")).and_then(|v| parse_color(&v)) {
+                palette.status_active_back = c;
+            }
             for (i, suffix) in PALETTE_KEYS.iter().enumerate() {
                 if let Some(c) = get(&format!("{prefix}{suffix}")).and_then(|v| parse_color(&v)) {
                     *palette.slot(i) = c;
@@ -294,6 +329,9 @@ impl Settings {
         }
         if let Some(v) = int("GlowRadius", 0, 64) {
             s.glow_radius = v;
+        }
+        if let Some(v) = int(KEY_ZOOM, 10, 1000) {
+            s.zoom = zoom_index(v);
         }
         if let Some(v) = int("LinkUnderline", 0, 1) {
             s.link_underline = v == 1;
@@ -342,6 +380,11 @@ mod tests {
             ("LightGlow", "#01020380"),
             ("DarkGlow", "#0a0b0c"),
             ("LinkUnderline", "0"),
+            ("Zoom", "120"),
+            ("LightSelection", "#111111"),
+            ("DarkSelection", "#222222"),
+            ("DarkSelectionBack", "#333333"),
+            ("LightStatusActiveText", "#444444"),
         ]);
         assert_eq!(s.mode, ViewMode::Classic);
         assert_eq!(CHARSETS[s.charset].0, "utf-8");
@@ -356,6 +399,12 @@ mod tests {
         assert_eq!((s.light.glow, s.light.glow_alpha), (rgb(1, 2, 3), 0x80));
         assert_eq!((s.dark.glow, s.dark.glow_alpha), (rgb(10, 11, 12), 0xFF));
         assert!(!s.link_underline);
+        assert_eq!(ZOOM_STEPS[s.zoom], 125);
+        assert_eq!(s.light.selection_back, rgb(0x11, 0x11, 0x11));
+        assert_eq!(s.dark.selection_back, rgb(0x33, 0x33, 0x33));
+        assert_eq!(s.light.status_active_text, rgb(0x44, 0x44, 0x44));
+        assert_eq!(zoom_index(100), ZOOM_DEFAULT);
+        assert_eq!(zoom_index(5000), ZOOM_STEPS.len() - 1);
     }
 
     #[test]

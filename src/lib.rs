@@ -9,6 +9,8 @@ pub mod textops;
 #[cfg(windows)]
 mod ini;
 #[cfg(windows)]
+mod keyhook;
+#[cfg(windows)]
 mod plugin;
 #[cfg(windows)]
 mod viewer;

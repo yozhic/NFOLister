@@ -244,6 +244,51 @@ pub fn text_only(lines: &[Vec<char>]) -> String {
     }
 }
 
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum CharClass {
+    Word,
+    Space,
+    Block,
+    Other,
+}
+
+fn class_of(c: char) -> CharClass {
+    if is_block_char(c) {
+        CharClass::Block
+    } else if c.is_whitespace() {
+        CharClass::Space
+    } else if is_word_char(c) {
+        CharClass::Word
+    } else {
+        CharClass::Other
+    }
+}
+
+/// Word under `col` for a double click: a run of letters/digits, or a run of
+/// punctuation. None on blocks, spaces and after the end of the line.
+pub fn word_at(line: &[char], col: usize) -> Option<(usize, usize)> {
+    let c = *line.get(col)?;
+    let cls = class_of(c);
+    if cls == CharClass::Block || cls == CharClass::Space {
+        return None;
+    }
+    let mut a = col;
+    while a > 0 && class_of(line[a - 1]) == cls {
+        a -= 1;
+    }
+    let mut b = col + 1;
+    while b < line.len() && class_of(line[b]) == cls {
+        b += 1;
+    }
+    Some((a, b))
+}
+
+/// Text of one line for a triple click: blocks become spaces, spaces at both ends removed.
+pub fn row_text(line: &[char]) -> String {
+    let s: String = line.iter().map(|&c| if is_block_char(c) { ' ' } else { c }).collect();
+    s.trim().to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,5 +399,23 @@ mod tests {
         assert!(!is_block_char('─'));
         assert!(is_block_char('█'));
         assert!(is_block_char('■'));
+    }
+
+    #[test]
+    fn words() {
+        let l: Vec<char> = "██ foo_bar, x.y ".chars().collect();
+        assert_eq!(word_at(&l, 4), Some((3, 10)));
+        assert_eq!(word_at(&l, 10), Some((10, 11)));
+        assert_eq!(word_at(&l, 0), None);
+        assert_eq!(word_at(&l, 11), None);
+        assert_eq!(word_at(&l, 99), None);
+    }
+
+    #[test]
+    fn row_text_trims_and_drops_blocks() {
+        let l: Vec<char> = "  ██ Group ▓▓ 2026  ".chars().collect();
+        assert_eq!(row_text(&l), "Group    2026");
+        let b: Vec<char> = "███".chars().collect();
+        assert_eq!(row_text(&b), "");
     }
 }
