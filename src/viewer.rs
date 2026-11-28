@@ -13,14 +13,13 @@ use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
 use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
-use windows_sys::Win32::UI::Controls::{
-    DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_SELECTED, ODT_MENU, SetScrollInfo, SetWindowTheme,
-};
+use windows_sys::Win32::UI::Controls::{SetScrollInfo, SetWindowTheme};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use crate::config::{CHARSETS, KEY_CHARSET, KEY_MODE, Palette, Settings, ThemeChoice, ViewMode, mix};
+use crate::config::{CHARSETS, Color, KEY_CHARSET, KEY_MODE, Palette, Settings, ThemeChoice, ViewMode, mix};
+use crate::glow::Mask;
 use crate::ini::{self, Store};
 use crate::plugin::*;
 use crate::textops::{self, Hit, Pos, SearchOptions};
@@ -220,6 +219,32 @@ fn class_name_of(hwnd: HWND) -> String {
     let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
+
+/// Rectangle of a block shape in the cell (x, y, cw, ch) and its density:
+/// 0 = full, 1 = light shade, 2 = medium shade, 3 = dark shade.
+fn block_rect(shape: &Shape, x: i32, y: i32, cw: i32, ch: i32) -> Option<(RECT, usize)> {
+    let full = rect(x, y, x + cw, y + ch);
+    Some(match shape {
+        Shape::FullBlock => (full, 0),
+        Shape::FullBlockLightShade => (full, 1),
+        Shape::FullBlockMediumShade => (full, 2),
+        Shape::FullBlockDarkShade => (full, 3),
+        Shape::LowerHalf => (rect(x, y + ch / 2, x + cw, y + ch), 0),
+        Shape::UpperHalf => (rect(x, y, x + cw, y + ch / 2), 0),
+        Shape::LeftHalf => (rect(x, y, x + cw / 2, y + ch), 0),
+        Shape::RightHalf => (rect(x + cw / 2, y, x + cw, y + ch), 0),
+        Shape::BlackSquare | Shape::BlackSquareSmall => {
+            let side = if *shape == Shape::BlackSquare { cw * 3 / 4 } else { cw / 2 }.max(1);
+            let sx = x + (cw - side) / 2;
+            let sy = y + (ch - side) / 2;
+            (rect(sx, sy, sx + side, sy + side), 0)
+        }
+        _ => return None,
+    })
+}
+
+/// Share of the block colour for each density (see block_rect).
+const DENSITY: [u32; 4] = [255, 64, 128, 192];
 
 fn safe_url(url: &str) -> bool {
     let u = url.to_ascii_lowercase();
@@ -700,7 +725,7 @@ impl Viewer {
         }
         let ry = (y + self.top - m).max(0) / ch;
         let row = (ry as usize).min(self.lines.len() - 1);
-        let rx = (x + self.left - m + cw / 2).max(0) / cw;
+        let rx = (x - self.origin_x() + cw / 2).max(0) / cw;
         let col = (rx as usize).min(self.lines[row].len());
         Pos::new(row, col)
     }
@@ -713,7 +738,7 @@ impl Viewer {
         let (cw, ch) = self.cell();
         let m = self.margin();
         let gy = y + self.top - m;
-        let gx = x + self.left - m;
+        let gx = x - self.origin_x();
         if gy < 0 || gx < 0 {
             return None;
         }
@@ -804,6 +829,9 @@ impl Viewer {
                 );
                 SelectObject(mem, old);
             } else {
+                if self.mode == ViewMode::Rendered && self.settings.glow {
+                    self.paint_glow(mem);
+                }
                 self.paint_selection(mem);
                 match self.mode {
                     ViewMode::Classic => self.paint_classic(mem),
@@ -829,8 +857,18 @@ impl Viewer {
         (first.min(last), last)
     }
 
+    /// Free space left of the text when it is narrower than the window: the text is centred.
+    fn center_offset(&self) -> i32 {
+        ((self.view_w() - self.content_size().0) / 2).max(0)
+    }
+
+    /// Client x of column 0.
+    fn origin_x(&self) -> i32 {
+        self.margin() - self.left + self.center_offset()
+    }
+
     fn cell_x(&self, col: usize) -> i32 {
-        self.margin() - self.left + col as i32 * self.cell().0
+        self.origin_x() + col as i32 * self.cell().0
     }
 
     fn cell_y(&self, row: usize) -> i32 {
@@ -912,9 +950,9 @@ impl Viewer {
         unsafe {
             let brushes = [
                 CreateSolidBrush(p.block),
-                CreateSolidBrush(mix(p.back, p.block, 64)),
-                CreateSolidBrush(mix(p.back, p.block, 128)),
-                CreateSolidBrush(mix(p.back, p.block, 192)),
+                CreateSolidBrush(mix(p.back, p.block, DENSITY[1])),
+                CreateSolidBrush(mix(p.back, p.block, DENSITY[2])),
+                CreateSolidBrush(mix(p.back, p.block, DENSITY[3])),
             ];
             let start = grid.lines.partition_point(|l| l.row < first);
             for line in grid.lines[start..].iter().take_while(|l| l.row < last) {
@@ -922,25 +960,9 @@ impl Viewer {
                 for group in &line.block_groups {
                     for (i, shape) in group.blocks.iter().enumerate() {
                         let x = self.cell_x(group.col + i);
-                        let full = rect(x, y, x + cw, y + ch);
-                        let (r, brush) = match shape {
-                            Shape::FullBlock => (full, brushes[0]),
-                            Shape::FullBlockLightShade => (full, brushes[1]),
-                            Shape::FullBlockMediumShade => (full, brushes[2]),
-                            Shape::FullBlockDarkShade => (full, brushes[3]),
-                            Shape::LowerHalf => (rect(x, y + ch / 2, x + cw, y + ch), brushes[0]),
-                            Shape::UpperHalf => (rect(x, y, x + cw, y + ch / 2), brushes[0]),
-                            Shape::LeftHalf => (rect(x, y, x + cw / 2, y + ch), brushes[0]),
-                            Shape::RightHalf => (rect(x + cw / 2, y, x + cw, y + ch), brushes[0]),
-                            Shape::BlackSquare | Shape::BlackSquareSmall => {
-                                let side = if *shape == Shape::BlackSquare { cw * 3 / 4 } else { cw / 2 }.max(1);
-                                let sx = x + (cw - side) / 2;
-                                let sy = y + (ch - side) / 2;
-                                (rect(sx, sy, sx + side, sy + side), brushes[0])
-                            }
-                            _ => continue,
-                        };
-                        FillRect(dc, &r, brush);
+                        if let Some((r, density)) = block_rect(shape, x, y, cw, ch) {
+                            FillRect(dc, &r, brushes[density]);
+                        }
                     }
                 }
             }
@@ -963,6 +985,85 @@ impl Viewer {
                 }
             }
             SelectObject(dc, old);
+        }
+    }
+
+    /// Glow under the blocks: block mask of the visible area (plus the radius
+    /// on each side), blurred and alpha-blended in the glow colour.
+    fn paint_glow(&self, dc: HDC) {
+        let Some(grid) = self.nfo.get_renderer_grid() else { return };
+        if !grid.has_blocks {
+            return;
+        }
+        let r = scale(self.settings.glow_radius, self.dpi);
+        let (vw, vh) = (self.view_w(), self.view_h());
+        if r <= 0 || vw <= 0 || vh <= 0 {
+            return;
+        }
+        let (cw, ch) = self.cell();
+        let (mw, mh) = ((vw + 2 * r) as usize, (vh + 2 * r) as usize);
+        let mut mask = Mask::new(mw, mh);
+
+        // Rows that can throw glow into the window.
+        let (first, last) = self.visible_rows();
+        let extra = (r / ch.max(1) + 1) as usize;
+        let first = first.saturating_sub(extra);
+        let last = last + extra;
+        let start = grid.lines.partition_point(|l| l.row < first);
+        let (ox, oy) = (self.view.left - r, self.view.top - r);
+        for line in grid.lines[start..].iter().take_while(|l| l.row < last) {
+            let y = self.cell_y(line.row);
+            for group in &line.block_groups {
+                for (i, shape) in group.blocks.iter().enumerate() {
+                    let x = self.cell_x(group.col + i);
+                    if let Some((b, density)) = block_rect(shape, x, y, cw, ch) {
+                        mask.fill_rect(b.left - ox, b.top - oy, b.right - ox, b.bottom - oy, DENSITY[density] as u8);
+                    }
+                }
+            }
+        }
+        mask.blur(r as usize);
+        self.blend_mask(dc, &mask, r as usize, self.pal.glow);
+    }
+
+    /// Alpha-blend the part of `mask` that covers the window (offset `pad`) in `color`.
+    fn blend_mask(&self, dc: HDC, mask: &Mask, pad: usize, color: Color) {
+        let (vw, vh) = (self.view_w(), self.view_h());
+        let (cr, cg, cb) = (color & 0xFF, (color >> 8) & 0xFF, (color >> 16) & 0xFF);
+        unsafe {
+            let mut bmi: BITMAPINFO = std::mem::zeroed();
+            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = vw;
+            bmi.bmiHeader.biHeight = -vh; // top-down
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB as u32;
+            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+            let bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+            if bmp.is_null() || bits.is_null() {
+                return;
+            }
+            let px = std::slice::from_raw_parts_mut(bits as *mut u32, (vw * vh) as usize);
+            for y in 0..vh as usize {
+                let row = &mask.data[(y + pad) * mask.width + pad..];
+                for x in 0..vw as usize {
+                    let a = row[x] as u32;
+                    // Premultiplied BGRA.
+                    px[y * vw as usize + x] = (a << 24) | ((cr * a / 255) << 16) | ((cg * a / 255) << 8) | (cb * a / 255);
+                }
+            }
+            let src = CreateCompatibleDC(dc);
+            let old = SelectObject(src, bmp);
+            let bf = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            AlphaBlend(dc, self.view.left, self.view.top, vw, vh, src, 0, 0, vw, vh, bf);
+            SelectObject(src, old);
+            DeleteDC(src);
+            DeleteObject(bmp);
         }
     }
 
@@ -996,36 +1097,38 @@ impl Viewer {
             SetTextColor(dc, p.status_text);
             self.status_items.clear();
 
-            let mut x = sr.left + gap;
             let top = sr.top + 1 + gap;
             let bottom = sr.bottom - gap;
-            let items = [
-                (StatusItem::Rendered, "Rendered".to_string(), self.mode == ViewMode::Rendered),
-                (StatusItem::Classic, "Classic".to_string(), self.mode == ViewMode::Classic),
-                (StatusItem::Charset, format!("{}  \u{25BE}", self.charset_label()), false),
-            ];
-            for (i, (item, label, active)) in items.iter().enumerate() {
-                if i == 2 {
-                    x += pad;
-                    fill(dc, &rect(x - pad / 2, top + gap, x - pad / 2 + 1, bottom - gap), p.status_border);
-                }
-                let w = text_width(dc, label) + pad * 2;
-                let r = rect(x, top, x + w, bottom);
-                if *active {
+            let hover = self.hover;
+            let mut items: Vec<(RECT, StatusItem)> = Vec::new();
+            let mut item_box = |dc: HDC, r: RECT, item: StatusItem, label: &str, active: bool, align: u32| {
+                if active {
                     fill(dc, &r, p.status_active);
-                } else if self.hover == Some(*item) {
+                } else if hover == Some(item) {
                     fill(dc, &r, mix(p.status_back, p.status_active, 140));
                 }
-                draw_text(dc, label, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-                self.status_items.push((r, *item));
+                draw_text(dc, label, &r, align | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                items.push((r, item));
+            };
+
+            // Left: view mode.
+            let mut x = sr.left + gap;
+            for (item, label, active) in [
+                (StatusItem::Rendered, "Rendered", self.mode == ViewMode::Rendered),
+                (StatusItem::Classic, "Classic", self.mode == ViewMode::Classic),
+            ] {
+                let w = text_width(dc, label) + pad * 2;
+                item_box(dc, rect(x, top, x + w, bottom), item, label, active, DT_CENTER);
                 x += w + gap;
             }
 
-            if self.error.is_none() {
-                let info = format!("{} \u{00D7} {}", self.cols, self.lines.len());
-                let r = rect(x + pad, top, sr.right - pad, bottom);
-                draw_text(dc, &info, &r, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-            }
+            // Right: charset.
+            let label = format!("{}  \u{25BE}", self.charset_label());
+            let w = text_width(dc, &label) + pad * 2;
+            let right = sr.right - gap;
+            let left = (right - w).max(x + pad);
+            item_box(dc, rect(left, top, right, bottom), StatusItem::Charset, &label, false, DT_CENTER);
+            self.status_items = items;
             SelectObject(dc, old);
         }
     }
@@ -1119,7 +1222,7 @@ impl Viewer {
                 StatusItem::Classic => self.set_mode(ViewMode::Classic),
                 StatusItem::Charset => {
                     let r = self.status_items.iter().find(|(_, i)| *i == item).map(|(r, _)| *r).unwrap();
-                    let mut pt = POINT { x: r.left, y: r.top };
+                    let mut pt = POINT { x: r.right, y: r.top };
                     unsafe { ClientToScreen(self.hwnd, &mut pt) };
                     return Deferred::CharsetMenu(pt.x, pt.y);
                 }
@@ -1208,11 +1311,14 @@ impl Drop for Viewer {
 }
 
 // ---------------------------------------------------------------------------
-// Charset menu (owner drawn, so it follows the plugin theme)
+// Charset menu: the system popup menu. Hypothesis (to check in TC): Total Commander
+// in dark mode switches its process to dark menus, so this menu follows the TC theme.
+// The plugin does not change the process-wide menu mode itself.
 
+/// `x`, `y`: screen point at the right top corner of the status bar item.
 fn show_charset_menu(hwnd: HWND, x: i32, y: i32) {
-    let (current, back) = match viewer_of(hwnd) {
-        Some(v) => (v.charset, v.pal.status_back),
+    let current = match viewer_of(hwnd) {
+        Some(v) => v.charset,
         None => return,
     };
     unsafe {
@@ -1220,24 +1326,18 @@ fn show_charset_menu(hwnd: HWND, x: i32, y: i32) {
         if menu.is_null() {
             return;
         }
-        for i in 0..CHARSETS.len() {
-            let flags = MF_OWNERDRAW | if i == current { MF_CHECKED } else { 0 };
-            AppendMenuW(menu, flags, i + 1, i as *const u16);
+        for (i, (_, label, _)) in CHARSETS.iter().enumerate() {
+            let text = wide(label);
+            AppendMenuW(menu, MF_STRING, i + 1, text.as_ptr());
+            if i == 0 {
+                AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+            }
         }
-        let brush = CreateSolidBrush(back);
-        let mi = MENUINFO {
-            cbSize: std::mem::size_of::<MENUINFO>() as u32,
-            fMask: MIM_BACKGROUND,
-            dwStyle: 0,
-            cyMax: 0,
-            hbrBack: brush,
-            dwContextHelpID: 0,
-            dwMenuData: 0,
-        };
-        SetMenuInfo(menu, &mi);
+        let last = CHARSETS.len() as u32;
+        CheckMenuRadioItem(menu, 1, last, current as u32 + 1, MF_BYCOMMAND);
         let cmd = TrackPopupMenu(
             menu,
-            TPM_RETURNCMD | TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_NONOTIFY,
+            TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_BOTTOMALIGN | TPM_NONOTIFY,
             x,
             y,
             0,
@@ -1245,58 +1345,11 @@ fn show_charset_menu(hwnd: HWND, x: i32, y: i32) {
             std::ptr::null(),
         );
         DestroyMenu(menu);
-        DeleteObject(brush);
         if cmd > 0 {
             if let Some(v) = viewer_of(hwnd) {
                 v.set_charset(cmd as usize - 1);
             }
         }
-    }
-}
-
-fn measure_menu_item(hwnd: HWND, mis: &mut MEASUREITEMSTRUCT) {
-    let Some(v) = viewer_of(hwnd) else { return };
-    let i = mis.itemData;
-    if i >= CHARSETS.len() {
-        return;
-    }
-    unsafe {
-        let dc = GetDC(hwnd);
-        let old = SelectObject(dc, v.fonts.status);
-        let w = text_width(dc, CHARSETS[i].1);
-        SelectObject(dc, old);
-        ReleaseDC(hwnd, dc);
-        mis.itemWidth = (w + scale(48, v.dpi)) as u32;
-        mis.itemHeight = (text_metrics(v.fonts.status).1 + scale(10, v.dpi)) as u32;
-    }
-}
-
-fn draw_menu_item(hwnd: HWND, dis: &DRAWITEMSTRUCT) {
-    let Some(v) = viewer_of(hwnd) else { return };
-    let i = dis.itemData;
-    if i >= CHARSETS.len() {
-        return;
-    }
-    let p = v.pal;
-    let selected = dis.itemState & ODS_SELECTED != 0;
-    unsafe {
-        let dc = dis.hDC;
-        fill(dc, &dis.rcItem, if selected { p.status_active } else { p.status_back });
-        SetBkMode(dc, TRANSPARENT as _);
-        SetTextColor(dc, p.status_text);
-        let old = SelectObject(dc, v.fonts.status);
-        let r = dis.rcItem;
-        let check_w = scale(24, v.dpi);
-        if i == v.charset {
-            draw_text(dc, "\u{2713}", &rect(r.left, r.top, r.left + check_w, r.bottom), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        }
-        draw_text(
-            dc,
-            CHARSETS[i].1,
-            &rect(r.left + check_w, r.top, r.right, r.bottom),
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-        );
-        SelectObject(dc, old);
     }
 }
 
@@ -1418,22 +1471,6 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
                 ScreenToClient(hwnd, &mut pt);
                 SetCursor(LoadCursorW(std::ptr::null_mut(), v.cursor_at(pt.x, pt.y)));
             }
-            Some(1)
-        }
-        WM_MEASUREITEM => {
-            let mis = unsafe { &mut *(lparam as *mut MEASUREITEMSTRUCT) };
-            if mis.CtlType != ODT_MENU {
-                return None;
-            }
-            measure_menu_item(hwnd, mis);
-            Some(1)
-        }
-        WM_DRAWITEM => {
-            let dis = unsafe { &*(lparam as *const DRAWITEMSTRUCT) };
-            if dis.CtlType != ODT_MENU {
-                return None;
-            }
-            draw_menu_item(hwnd, dis);
             Some(1)
         }
         WM_NCDESTROY => {

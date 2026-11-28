@@ -106,6 +106,7 @@ pub struct Palette {
     pub status_text: Color,
     pub status_active: Color,
     pub status_border: Color,
+    pub glow: Color,
 }
 
 /// Ini key suffixes, the same for both themes: LightBack, DarkBack, ...
@@ -119,6 +120,7 @@ pub const PALETTE_KEYS: &[&str] = &[
     "StatusText",
     "StatusActive",
     "StatusBorder",
+    "Glow",
 ];
 
 impl Palette {
@@ -132,6 +134,8 @@ impl Palette {
         status_text: rgb(0x1A, 0x1A, 0x1A),
         status_active: rgb(0xD0, 0xD8, 0xE4),
         status_border: rgb(0xC8, 0xC8, 0xC8),
+        // iNFekt default blur colour: 50 % grey (crates/infekt/src/settings.rs:32).
+        glow: rgb(0x80, 0x80, 0x80),
     };
 
     pub const DARK: Palette = Palette {
@@ -144,6 +148,7 @@ impl Palette {
         status_text: rgb(0xE0, 0xE0, 0xE0),
         status_active: rgb(0x3F, 0x4A, 0x5A),
         status_border: rgb(0x3A, 0x3A, 0x3A),
+        glow: rgb(0x4A, 0x6A, 0x8A),
     };
 
     fn slot(&mut self, i: usize) -> &mut Color {
@@ -156,7 +161,8 @@ impl Palette {
             5 => &mut self.status_back,
             6 => &mut self.status_text,
             7 => &mut self.status_active,
-            _ => &mut self.status_border,
+            8 => &mut self.status_border,
+            _ => &mut self.glow,
         }
     }
 }
@@ -182,6 +188,10 @@ pub struct Settings {
     /// Size of one character cell in rendered mode, in pixels at 96 DPI.
     pub block_width: i32,
     pub block_height: i32,
+    /// Glow around blocks in rendered mode.
+    pub glow: bool,
+    /// Glow radius in pixels at 96 DPI.
+    pub glow_radius: i32,
 }
 
 impl Default for Settings {
@@ -197,6 +207,9 @@ impl Default for Settings {
             status_font: FontSpec { face: "Segoe UI".into(), size: 9 },
             block_width: 7,
             block_height: 12,
+            glow: true,
+            // iNFekt default blur radius (crates/infekt/src/settings.rs:33).
+            glow_radius: 15,
         }
     }
 }
@@ -254,6 +267,12 @@ impl Settings {
         if let Some(v) = int("BlockHeight", 2, 128) {
             s.block_height = v;
         }
+        if let Some(v) = int("Glow", 0, 1) {
+            s.glow = v == 1;
+        }
+        if let Some(v) = int("GlowRadius", 0, 64) {
+            s.glow_radius = v;
+        }
         s
     }
 
@@ -293,6 +312,9 @@ mod tests {
             ("ClassicFontSize", "12"),
             ("BlockWidth", "8"),
             ("BlockHeight", "1000"),
+            ("Glow", "0"),
+            ("GlowRadius", "20"),
+            ("LightGlow", "#010203"),
         ]);
         assert_eq!(s.mode, ViewMode::Classic);
         assert_eq!(CHARSETS[s.charset].0, "utf-8");
@@ -302,6 +324,9 @@ mod tests {
         assert_eq!(s.classic_font, FontSpec { face: "Lucida Console".into(), size: 12 });
         assert_eq!(s.block_width, 8);
         assert_eq!(s.block_height, 12);
+        assert!(!s.glow);
+        assert_eq!(s.glow_radius, 20);
+        assert_eq!(s.light.glow, rgb(1, 2, 3));
     }
 
     #[test]

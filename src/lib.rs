@@ -2,6 +2,7 @@
 //! The text engine is infekt-core from iNFekt (vendor/infekt-core, GPL-2.0).
 
 pub mod config;
+pub mod glow;
 pub mod paths;
 pub mod textops;
 
