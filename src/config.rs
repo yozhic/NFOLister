@@ -11,18 +11,27 @@ pub const KEY_CHARSET: &str = "Charset";
 pub const KEY_THEME: &str = "Theme";
 pub const KEY_ZOOM: &str = "Zoom";
 
-/// Zoom steps in percent.
+/// Zoom limits and steps, in percent.
+pub const ZOOM_MIN: i32 = 30;
+pub const ZOOM_MAX: i32 = 400;
+pub const ZOOM_DEFAULT: i32 = 100;
+/// Fine step: Ctrl + wheel, slider drag, wheel over the slider.
+pub const ZOOM_FINE: i32 = 5;
+/// Coarse steps: Ctrl + plus / minus and the slider buttons.
 pub const ZOOM_STEPS: &[i32] = &[30, 50, 67, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300, 400];
-pub const ZOOM_DEFAULT: usize = 5;
 
-/// Index of the zoom step nearest to `percent`.
-pub fn zoom_index(percent: i32) -> usize {
-    ZOOM_STEPS
-        .iter()
-        .enumerate()
-        .min_by_key(|(_, z)| (**z - percent).abs())
-        .map(|(i, _)| i)
-        .unwrap_or(ZOOM_DEFAULT)
+pub fn clamp_zoom(percent: i32) -> i32 {
+    percent.clamp(ZOOM_MIN, ZOOM_MAX)
+}
+
+/// Next coarse step above `percent`.
+pub fn zoom_step_up(percent: i32) -> i32 {
+    ZOOM_STEPS.iter().copied().find(|&z| z > percent).unwrap_or(ZOOM_MAX)
+}
+
+/// Next coarse step below `percent`.
+pub fn zoom_step_down(percent: i32) -> i32 {
+    ZOOM_STEPS.iter().rev().copied().find(|&z| z < percent).unwrap_or(ZOOM_MIN)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -232,8 +241,8 @@ pub struct Settings {
     pub glow: bool,
     /// Glow radius in pixels at 96 DPI.
     pub glow_radius: i32,
-    /// Index in ZOOM_STEPS.
-    pub zoom: usize,
+    /// Zoom in percent.
+    pub zoom: i32,
     /// Underline links.
     pub link_underline: bool,
 }
@@ -330,8 +339,8 @@ impl Settings {
         if let Some(v) = int("GlowRadius", 0, 64) {
             s.glow_radius = v;
         }
-        if let Some(v) = int(KEY_ZOOM, 10, 1000) {
-            s.zoom = zoom_index(v);
+        if let Some(v) = int(KEY_ZOOM, 1, 10_000) {
+            s.zoom = clamp_zoom(v);
         }
         if let Some(v) = int("LinkUnderline", 0, 1) {
             s.link_underline = v == 1;
@@ -399,12 +408,22 @@ mod tests {
         assert_eq!((s.light.glow, s.light.glow_alpha), (rgb(1, 2, 3), 0x80));
         assert_eq!((s.dark.glow, s.dark.glow_alpha), (rgb(10, 11, 12), 0xFF));
         assert!(!s.link_underline);
-        assert_eq!(ZOOM_STEPS[s.zoom], 125);
+        assert_eq!(s.zoom, 120);
         assert_eq!(s.light.selection_back, rgb(0x11, 0x11, 0x11));
         assert_eq!(s.dark.selection_back, rgb(0x33, 0x33, 0x33));
         assert_eq!(s.light.status_active_text, rgb(0x44, 0x44, 0x44));
-        assert_eq!(zoom_index(100), ZOOM_DEFAULT);
-        assert_eq!(zoom_index(5000), ZOOM_STEPS.len() - 1);
+        assert_eq!(settings(&[("Zoom", "5000")]).zoom, ZOOM_MAX);
+        assert_eq!(settings(&[("Zoom", "bad")]).zoom, ZOOM_DEFAULT);
+    }
+
+    #[test]
+    fn zoom_steps() {
+        assert_eq!(zoom_step_up(100), 110);
+        assert_eq!(zoom_step_up(105), 110);
+        assert_eq!(zoom_step_down(105), 100);
+        assert_eq!(zoom_step_down(100), 90);
+        assert_eq!(zoom_step_up(400), ZOOM_MAX);
+        assert_eq!(zoom_step_down(30), ZOOM_MIN);
     }
 
     #[test]

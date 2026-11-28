@@ -19,7 +19,8 @@ use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::{
-    CHARSETS, Color, KEY_CHARSET, KEY_MODE, KEY_ZOOM, Palette, Settings, ThemeChoice, ViewMode, ZOOM_DEFAULT, ZOOM_STEPS, mix,
+    CHARSETS, Color, KEY_CHARSET, KEY_MODE, KEY_ZOOM, Palette, Settings, ThemeChoice, ViewMode, ZOOM_DEFAULT, ZOOM_FINE, ZOOM_MAX,
+    ZOOM_MIN, clamp_zoom, mix, zoom_step_down, zoom_step_up,
 };
 use crate::keyhook;
 use crate::glow::Mask;
@@ -135,8 +136,10 @@ struct Viewer {
     view: RECT,
     wheel_rest: i32,
     zoom_rest: i32,
-    /// Index in ZOOM_STEPS.
-    zoom: usize,
+    /// Zoom in percent.
+    zoom: i32,
+    /// Double click + drag: the first word (start, end); the selection grows by words.
+    word_drag: Option<(Pos, Pos)>,
     sel_mode: SelMode,
     /// Time and point of the last double click (for the triple click).
     last_dblclk: Option<(u32, i32, i32)>,
@@ -465,6 +468,7 @@ pub fn create(parent: HWND, path: &Path, show_flags: i32) -> Option<HWND> {
         wheel_rest: 0,
         zoom_rest: 0,
         zoom,
+        word_drag: None,
         sel_mode: SelMode::Stream,
         last_dblclk: None,
         zoom_popup: std::ptr::null_mut(),
@@ -524,13 +528,22 @@ pub fn close(hwnd: HWND) {
 pub fn hook_key(vk: u16) -> bool {
     let focus = unsafe { GetFocus() };
     let Some(v) = viewer_of(focus) else { return false };
-    if vk == VK_ESCAPE && !v.zoom_popup.is_null() {
-        let p = v.zoom_popup;
-        unsafe { DestroyWindow(p) };
-        return true;
-    }
     let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
     let alt = unsafe { GetKeyState(VK_MENU as i32) } < 0;
+    if vk == VK_ESCAPE && !ctrl && !alt {
+        // Esc: close the zoom slider, else clear the selection. With nothing
+        // to close or clear, Esc goes on to Lister (F3: closes the window).
+        if !v.zoom_popup.is_null() {
+            let p = v.zoom_popup;
+            unsafe { DestroyWindow(p) };
+            return true;
+        }
+        if v.has_selection() {
+            v.clear_selection();
+            return true;
+        }
+        return false;
+    }
     if !ctrl || alt {
         // Alt+Ctrl is AltGr on many layouts: leave it alone.
         return false;
@@ -618,27 +631,35 @@ impl Viewer {
 
     /// DPI for the text, with zoom.
     fn content_dpi(&self) -> i32 {
-        (self.dpi * ZOOM_STEPS[self.zoom] / 100).max(1)
+        (self.dpi * self.zoom / 100).max(1)
     }
 
-    fn set_zoom(&mut self, zoom: usize) {
-        let zoom = zoom.min(ZOOM_STEPS.len() - 1);
+    fn set_zoom(&mut self, zoom: i32) {
+        let zoom = clamp_zoom(zoom);
         if zoom == self.zoom {
             return;
         }
         // Keep the first visible line.
         let row = self.top / self.cell().1.max(1);
         self.zoom = zoom;
-        self.store.set(KEY_ZOOM, &ZOOM_STEPS[zoom].to_string());
+        self.store.set(KEY_ZOOM, &zoom.to_string());
         self.make_fonts();
         self.top = row * self.cell().1;
         self.layout();
         self.invalidate();
     }
 
-    fn zoom_by(&mut self, steps: i32) {
-        let z = (self.zoom as i32 + steps).clamp(0, ZOOM_STEPS.len() as i32 - 1);
-        self.set_zoom(z as usize);
+    /// Coarse step: Ctrl + plus / minus, slider buttons.
+    fn zoom_step(&mut self, up: bool) {
+        let z = if up { zoom_step_up(self.zoom) } else { zoom_step_down(self.zoom) };
+        self.set_zoom(z);
+    }
+
+    fn clear_selection(&mut self) {
+        self.sel_a = Pos::default();
+        self.sel_b = Pos::default();
+        self.sel_mode = SelMode::Stream;
+        self.invalidate();
     }
 
     /// Ctrl+A: all text without blocks.
@@ -668,8 +689,8 @@ impl Viewer {
             0x41 if shift => self.select_all(),
             0x41 => self.select_all_text(),
             0x43 | VK_INSERT if !shift => self.copy_selection(),
-            VK_OEM_PLUS | VK_ADD => self.zoom_by(1),
-            VK_OEM_MINUS | VK_SUBTRACT => self.zoom_by(-1),
+            VK_OEM_PLUS | VK_ADD => self.zoom_step(true),
+            VK_OEM_MINUS | VK_SUBTRACT => self.zoom_step(false),
             0x30 | VK_NUMPAD0 => self.set_zoom(ZOOM_DEFAULT),
             _ => return false,
         }
@@ -1365,12 +1386,15 @@ impl Viewer {
             let left = (right - w).max(x + pad);
             item_box(dc, rect(left, top, right, bottom), StatusItem::Charset, &label, false, DT_CENTER);
 
-            let zl = format!("{} %", ZOOM_STEPS[self.zoom]);
+            let zl = format!("{} %", self.zoom);
             // Fixed width (widest value) so the item does not jump while zooming.
             let zw = text_width(dc, "400 %") + pad * 2;
-            let zr = left - gap;
+            // Separator between zoom and charset.
+            let sep = left - pad / 2;
+            let zr = left - pad;
             let popup_open = !self.zoom_popup.is_null();
             if zr - zw > x + pad {
+                fill(dc, &rect(sep, top + gap * 2, sep + 1, bottom - gap * 2), p.status_border);
                 item_box(dc, rect(zr - zw, top, zr, bottom), StatusItem::Zoom, &zl, popup_open, DT_CENTER);
             }
             self.status_items = items;
@@ -1437,12 +1461,25 @@ impl Viewer {
         }
     }
 
+    fn cursor_over_zoom_popup(&self) -> bool {
+        if self.zoom_popup.is_null() {
+            return false;
+        }
+        let mut pt = POINT { x: 0, y: 0 };
+        let mut r = rect(0, 0, 0, 0);
+        unsafe {
+            GetCursorPos(&mut pt);
+            GetWindowRect(self.zoom_popup, &mut r);
+        }
+        in_rect(&r, pt.x, pt.y)
+    }
+
     fn on_zoom_wheel(&mut self, delta: i32) {
         self.zoom_rest += delta;
         let steps = self.zoom_rest / 120;
         if steps != 0 {
             self.zoom_rest -= steps * 120;
-            self.zoom_by(steps);
+            self.set_zoom(self.zoom + steps * ZOOM_FINE);
         }
     }
 
@@ -1522,25 +1559,51 @@ impl Viewer {
         Deferred::None
     }
 
+    /// Scroll when the mouse leaves the text area while selecting.
+    fn autoscroll(&mut self, x: i32, y: i32) {
+        let (cw, ch) = self.cell();
+        let mut top = self.top;
+        let mut left = self.left;
+        if y < self.view.top {
+            top -= ch;
+        } else if y >= self.view.bottom {
+            top += ch;
+        }
+        if x < self.view.left {
+            left -= cw * 2;
+        } else if x >= self.view.right {
+            left += cw * 2;
+        }
+        if top != self.top || left != self.left {
+            self.scroll_to(left, top);
+        }
+    }
+
+    /// Double click + drag: extend the selection word by word from the first word.
+    fn drag_words(&mut self, x: i32, y: i32, first: (Pos, Pos)) {
+        self.autoscroll(x, y);
+        let (cx, cy) = (x.clamp(0, (self.view.right - 1).max(0)), y.clamp(0, (self.view.bottom - 1).max(0)));
+        let caret = self.pos_at(cx, cy);
+        let Some(line) = self.lines.get(caret.row) else { return };
+        // Character under the mouse (not the caret between characters).
+        let col = self.cell_at(cx, cy).map(|(_, c)| c).unwrap_or(caret.col).min(line.len());
+        let (wa, wb) = textops::word_at(line, col).unwrap_or((caret.col, caret.col));
+        let (a0, b0) = first;
+        let (a, b) = if Pos::new(caret.row, wa) < a0 { (b0, Pos::new(caret.row, wa)) } else { (a0, Pos::new(caret.row, wb)) };
+        if (a, b) != (self.sel_a, self.sel_b) {
+            self.sel_a = a;
+            self.sel_b = b;
+            self.invalidate();
+        }
+    }
+
     fn on_mouse_move(&mut self, x: i32, y: i32) {
+        if let Some(first) = self.word_drag {
+            self.drag_words(x, y, first);
+            return;
+        }
         if self.selecting {
-            // Scroll when the mouse leaves the text area while selecting.
-            let (cw, ch) = self.cell();
-            let mut top = self.top;
-            let mut left = self.left;
-            if y < self.view.top {
-                top -= ch;
-            } else if y >= self.view.bottom {
-                top += ch;
-            }
-            if x < self.view.left {
-                left -= cw * 2;
-            } else if x >= self.view.right {
-                left += cw * 2;
-            }
-            if top != self.top || left != self.left {
-                self.scroll_to(left, top);
-            }
+            self.autoscroll(x, y);
             let pos = self.pos_at(x.clamp(0, self.view.right), y.clamp(0, self.view.bottom.max(1) - 1));
             if pos != self.sel_b {
                 self.sel_b = pos;
@@ -1566,6 +1629,9 @@ impl Viewer {
     }
 
     fn on_lbutton_up(&mut self, x: i32, y: i32) -> Deferred {
+        if self.word_drag.take().is_some() {
+            return Deferred::None;
+        }
         if !self.selecting {
             return Deferred::None;
         }
@@ -1590,6 +1656,7 @@ impl Viewer {
             self.sel_mode = SelMode::Stream;
             self.sel_a = Pos::new(row, a);
             self.sel_b = Pos::new(row, b);
+            self.word_drag = Some((self.sel_a, self.sel_b));
             self.invalidate();
         }
         self.last_dblclk = Some((unsafe { GetMessageTime() } as u32, x, y));
@@ -1815,10 +1882,16 @@ fn zoom_part_at(l: &ZoomLayout, x: i32, y: i32) -> Option<ZoomPart> {
     }
 }
 
-fn zoom_from_x(l: &ZoomLayout, x: i32) -> usize {
-    let n = ZOOM_STEPS.len() as i32 - 1;
+/// Slider position -> zoom, in 5 % steps.
+fn zoom_from_x(l: &ZoomLayout, x: i32) -> i32 {
     let w = (l.track.right - l.track.left).max(1);
-    (((x - l.track.left) * n + w / 2) / w).clamp(0, n) as usize
+    let range = ZOOM_MAX - ZOOM_MIN;
+    let raw = ZOOM_MIN + (x - l.track.left) * range / w;
+    clamp_zoom((raw + ZOOM_FINE / 2) / ZOOM_FINE * ZOOM_FINE)
+}
+
+fn zoom_to_x(l: &ZoomLayout, zoom: i32) -> i32 {
+    l.track.left + (l.track.right - l.track.left) * (clamp_zoom(zoom) - ZOOM_MIN) / (ZOOM_MAX - ZOOM_MIN)
 }
 
 fn paint_zoom_popup(popup: HWND, v: &Viewer, dc: HDC) {
@@ -1846,17 +1919,10 @@ fn paint_zoom_popup(popup: HWND, v: &Viewer, dc: HDC) {
         }
         SelectObject(dc, old);
 
-        // Track with a tick for every step and a mark at 100 %.
+        // Track (no scale) and the thumb.
         let cy = (l.track.top + l.track.bottom) / 2;
-        let tw = l.track.right - l.track.left;
         fill(dc, &rect(l.track.left, cy - 1, l.track.right, cy + 1), p.status_border);
-        let n = ZOOM_STEPS.len() as i32 - 1;
-        for i in 0..=n {
-            let x = l.track.left + tw * i / n;
-            let hgt = if i as usize == ZOOM_DEFAULT { 5 } else { 3 };
-            fill(dc, &rect(x, cy - hgt, x + 1, cy + hgt), p.status_border);
-        }
-        let x = l.track.left + tw * v.zoom as i32 / n;
+        let x = zoom_to_x(&l, v.zoom);
         let th = (c.bottom / 2).max(6);
         let tw2 = (th / 3).max(3);
         fill(dc, &rect(x - tw2, cy - th / 2, x + tw2 + 1, cy + th / 2), p.status_active_back);
@@ -1888,8 +1954,8 @@ fn zoom_handle(popup: HWND, msg: u32, lparam: LPARAM) -> Option<LRESULT> {
             let l = zoom_layout(popup);
             let v = popup_viewer(popup)?;
             match zoom_part_at(&l, x, y) {
-                Some(ZoomPart::Minus) => v.zoom_by(-1),
-                Some(ZoomPart::Plus) => v.zoom_by(1),
+                Some(ZoomPart::Minus) => v.zoom_step(false),
+                Some(ZoomPart::Plus) => v.zoom_step(true),
                 Some(ZoomPart::Track) => {
                     v.zoom_drag = true;
                     v.set_zoom(zoom_from_x(&l, x));
@@ -2005,7 +2071,7 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
             let v = viewer_of(hwnd)?;
             let delta = ((wparam >> 16) & 0xFFFF) as u16 as i16 as i32;
             let keys = (wparam & 0xFFFF) as u32;
-            if msg == WM_MOUSEWHEEL && keys & MK_CONTROL_FLAG != 0 {
+            if msg == WM_MOUSEWHEEL && (keys & MK_CONTROL_FLAG != 0 || v.cursor_over_zoom_popup()) {
                 v.on_zoom_wheel(delta);
             } else {
                 v.on_wheel(delta, msg == WM_MOUSEHWHEEL || keys & MK_SHIFT_FLAG != 0);
@@ -2033,7 +2099,11 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
         }
         WM_LBUTTONDBLCLK => {
             let (x, y) = lparam_xy(lparam);
-            viewer_of(hwnd)?.on_double_click(x, y);
+            let v = viewer_of(hwnd)?;
+            v.on_double_click(x, y);
+            if v.word_drag.is_some() {
+                unsafe { SetCapture(hwnd) };
+            }
             Some(0)
         }
         WM_DESTROY => {
@@ -2058,6 +2128,7 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
         WM_CAPTURECHANGED => {
             if let Some(v) = viewer_of(hwnd) {
                 v.selecting = false;
+                v.word_drag = None;
             }
             Some(0)
         }

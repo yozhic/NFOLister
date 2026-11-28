@@ -56,6 +56,15 @@ jobs:
             }
           }
 
+      - name: Check version resource
+        shell: pwsh
+        run: |
+          foreach ($f in "dist\NFOLister.wlx","dist\NFOLister.wlx64") {
+            $vi = (Get-Item $f).VersionInfo
+            Write-Host "== $f"; $vi | Format-List FileDescription,FileVersion,ProductName,ProductVersion,CompanyName,LegalCopyright,InternalName,OriginalFilename,Comments | Out-String | Write-Host
+            if (-not $vi.FileVersion -or $vi.ProductName -ne "NFOLister") { throw "$f has no version resource" }
+          }
+
       - name: Get current date and time
         id: getdate
         shell: bash
