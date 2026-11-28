@@ -190,6 +190,60 @@ pub fn utf16_with_advances(chars: &[char], cell_width: i32) -> (Vec<u16>, Vec<i3
     (text, dx)
 }
 
+/// Block graphics: Block Elements U+2580–U+259F and the squares ■ ▪ that the
+/// engine draws as blocks (infekt-core nfo_renderer_grid.rs, get_block_shape).
+/// Box drawing (─│┌…) counts as text, as in the engine.
+pub fn is_block_char(c: char) -> bool {
+    matches!(c as u32, 0x2580..=0x259F | 0x25A0 | 0x25AA)
+}
+
+/// Text parts of a line: runs between block characters, without spaces at
+/// their ends. Returns [c0, c1) column ranges.
+pub fn text_spans(line: &[char]) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut start = 0;
+    for i in 0..=line.len() {
+        if i == line.len() || is_block_char(line[i]) {
+            let mut a = start;
+            let mut b = i;
+            while a < b && line[a].is_whitespace() {
+                a += 1;
+            }
+            while b > a && line[b - 1].is_whitespace() {
+                b -= 1;
+            }
+            if b > a {
+                spans.push((a, b));
+            }
+            start = i + 1;
+        }
+    }
+    spans
+}
+
+/// Is `col` inside a text part of the line (not a block, not blank)?
+pub fn is_text_at(line: &[char], col: usize) -> bool {
+    col < line.len() && text_spans(line).iter().any(|&(a, b)| col >= a && col < b)
+}
+
+/// The whole text without block graphics: blocks become spaces, trailing
+/// spaces and empty lines at the start and end are removed. Lines are joined with CRLF.
+pub fn text_only(lines: &[Vec<char>]) -> String {
+    let out: Vec<String> = lines
+        .iter()
+        .map(|l| {
+            let s: String = l.iter().map(|&c| if is_block_char(c) { ' ' } else { c }).collect();
+            s.trim_end().to_string()
+        })
+        .collect();
+    let first = out.iter().position(|l| !l.is_empty());
+    let last = out.iter().rposition(|l| !l.is_empty());
+    match (first, last) {
+        (Some(a), Some(b)) => out[a..=b].join("\r\n"),
+        _ => String::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,5 +329,30 @@ mod tests {
         let (t, dx) = utf16_with_advances(&chars, 8);
         assert_eq!(t.len(), 4);
         assert_eq!(dx, vec![8, 8, 0, 8]);
+    }
+
+    #[test]
+    fn spans_skip_blocks() {
+        let l: Vec<char> = "██ Hello  World ▓▓ x ░".chars().collect();
+        assert_eq!(text_spans(&l), vec![(3, 15), (19, 20)]);
+        assert!(is_text_at(&l, 3));
+        assert!(is_text_at(&l, 8)); // space between words
+        assert!(!is_text_at(&l, 0));
+        assert!(!is_text_at(&l, 16));
+        let blank: Vec<char> = "   ".chars().collect();
+        assert!(text_spans(&blank).is_empty());
+    }
+
+    #[test]
+    fn text_only_removes_blocks() {
+        let l = lines("████\n██ Group ██\n  ▀▀\n Release info  \n▄▄▄");
+        assert_eq!(text_only(&l), "   Group\r\n\r\n Release info");
+    }
+
+    #[test]
+    fn box_drawing_is_text() {
+        assert!(!is_block_char('─'));
+        assert!(is_block_char('█'));
+        assert!(is_block_char('■'));
     }
 }

@@ -87,6 +87,19 @@ pub fn parse_color(s: &str) -> Option<Color> {
     Some(rgb((v >> 16) as u8, (v >> 8) as u8, v as u8))
 }
 
+/// Parse CSS "#RRGGBBAA" (or "#RRGGBB" = opaque): colour and alpha 0..=255.
+pub fn parse_rgba(s: &str) -> Option<(Color, u8)> {
+    let t = s.trim().trim_start_matches('#');
+    match t.len() {
+        6 => parse_color(t).map(|c| (c, 255)),
+        8 if t.chars().all(|c| c.is_ascii_hexdigit()) => {
+            let a = u8::from_str_radix(&t[6..8], 16).ok()?;
+            parse_color(&t[..6]).map(|c| (c, a))
+        }
+        _ => None,
+    }
+}
+
 /// Mix two colours: `t` = 0..=255 share of `b`.
 pub fn mix(a: Color, b: Color, t: u32) -> Color {
     let ch = |c: Color, shift: u32| (c >> shift) & 0xFF;
@@ -107,6 +120,8 @@ pub struct Palette {
     pub status_active: Color,
     pub status_border: Color,
     pub glow: Color,
+    /// Glow intensity: alpha of the CSS colour #RRGGBBAA.
+    pub glow_alpha: u8,
 }
 
 /// Ini key suffixes, the same for both themes: LightBack, DarkBack, ...
@@ -120,7 +135,6 @@ pub const PALETTE_KEYS: &[&str] = &[
     "StatusText",
     "StatusActive",
     "StatusBorder",
-    "Glow",
 ];
 
 impl Palette {
@@ -136,6 +150,7 @@ impl Palette {
         status_border: rgb(0xC8, 0xC8, 0xC8),
         // iNFekt default blur colour: 50 % grey (crates/infekt/src/settings.rs:32).
         glow: rgb(0x80, 0x80, 0x80),
+        glow_alpha: 0xFF,
     };
 
     pub const DARK: Palette = Palette {
@@ -149,6 +164,7 @@ impl Palette {
         status_active: rgb(0x3F, 0x4A, 0x5A),
         status_border: rgb(0x3A, 0x3A, 0x3A),
         glow: rgb(0x4A, 0x6A, 0x8A),
+        glow_alpha: 0xFF,
     };
 
     fn slot(&mut self, i: usize) -> &mut Color {
@@ -161,8 +177,7 @@ impl Palette {
             5 => &mut self.status_back,
             6 => &mut self.status_text,
             7 => &mut self.status_active,
-            8 => &mut self.status_border,
-            _ => &mut self.glow,
+            _ => &mut self.status_border,
         }
     }
 }
@@ -192,6 +207,8 @@ pub struct Settings {
     pub glow: bool,
     /// Glow radius in pixels at 96 DPI.
     pub glow_radius: i32,
+    /// Underline links.
+    pub link_underline: bool,
 }
 
 impl Default for Settings {
@@ -210,6 +227,7 @@ impl Default for Settings {
             glow: true,
             // iNFekt default blur radius (crates/infekt/src/settings.rs:33).
             glow_radius: 15,
+            link_underline: true,
         }
     }
 }
@@ -239,6 +257,10 @@ impl Settings {
                 if let Some(c) = get(&format!("{prefix}{suffix}")).and_then(|v| parse_color(&v)) {
                     *palette.slot(i) = c;
                 }
+            }
+            if let Some((c, a)) = get(&format!("{prefix}Glow")).and_then(|v| parse_rgba(&v)) {
+                palette.glow = c;
+                palette.glow_alpha = a;
             }
         }
 
@@ -272,6 +294,9 @@ impl Settings {
         }
         if let Some(v) = int("GlowRadius", 0, 64) {
             s.glow_radius = v;
+        }
+        if let Some(v) = int("LinkUnderline", 0, 1) {
+            s.link_underline = v == 1;
         }
         s
     }
@@ -314,7 +339,9 @@ mod tests {
             ("BlockHeight", "1000"),
             ("Glow", "0"),
             ("GlowRadius", "20"),
-            ("LightGlow", "#010203"),
+            ("LightGlow", "#01020380"),
+            ("DarkGlow", "#0a0b0c"),
+            ("LinkUnderline", "0"),
         ]);
         assert_eq!(s.mode, ViewMode::Classic);
         assert_eq!(CHARSETS[s.charset].0, "utf-8");
@@ -326,7 +353,9 @@ mod tests {
         assert_eq!(s.block_height, 12);
         assert!(!s.glow);
         assert_eq!(s.glow_radius, 20);
-        assert_eq!(s.light.glow, rgb(1, 2, 3));
+        assert_eq!((s.light.glow, s.light.glow_alpha), (rgb(1, 2, 3), 0x80));
+        assert_eq!((s.dark.glow, s.dark.glow_alpha), (rgb(10, 11, 12), 0xFF));
+        assert!(!s.link_underline);
     }
 
     #[test]
@@ -334,6 +363,10 @@ mod tests {
         assert_eq!(parse_color("#FF0000"), Some(0x0000FF));
         assert_eq!(parse_color("00ff00"), Some(0x00FF00));
         assert_eq!(parse_color("#12345"), None);
+        assert_eq!(parse_rgba("#FF000080"), Some((0x0000FF, 0x80)));
+        assert_eq!(parse_rgba("#00ff00"), Some((0x00FF00, 0xFF)));
+        assert_eq!(parse_rgba("#00ff00f"), None);
+        assert_eq!(parse_rgba("#00ff00zz"), None);
         assert_eq!(mix(rgb(0, 0, 0), rgb(255, 255, 255), 255), rgb(255, 255, 255));
         assert_eq!(mix(rgb(0, 0, 0), rgb(255, 255, 255), 0), 0);
     }

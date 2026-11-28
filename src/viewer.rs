@@ -28,6 +28,14 @@ use crate::wide::wide;
 const CLASS_NAME: &str = "NFOListerWindow";
 const MK_SHIFT_FLAG: u32 = 0x0004;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+const MK_CONTROL_FLAG: u32 = 0x0008;
+/// Zoom steps in percent (Ctrl + wheel, Ctrl + plus / minus, Ctrl + 0 = 100 %).
+const ZOOM_STEPS: &[i32] = &[30, 50, 67, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300, 400];
+const ZOOM_DEFAULT: usize = 5;
+// Context menu commands.
+const CMD_COPY: usize = 1;
+const CMD_SELECT_ALL: usize = 2;
+const CMD_COPY_LINK: usize = 3;
 static LIVE_WINDOWS: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +50,8 @@ enum StatusItem {
 enum Deferred {
     None,
     CharsetMenu(i32, i32),
+    /// Screen point, link under the mouse.
+    ContextMenu(i32, i32, Option<String>),
     OpenUrl(String),
 }
 
@@ -54,6 +64,7 @@ struct LinkSpan {
 
 struct Fonts {
     classic: HFONT,
+    classic_link: HFONT,
     rendered: HFONT,
     rendered_link: HFONT,
     status: HFONT,
@@ -61,7 +72,7 @@ struct Fonts {
 
 impl Fonts {
     fn delete(&mut self) {
-        for f in [self.classic, self.rendered, self.rendered_link, self.status] {
+        for f in [self.classic, self.classic_link, self.rendered, self.rendered_link, self.status] {
             if !f.is_null() {
                 unsafe { DeleteObject(f) };
             }
@@ -99,6 +110,11 @@ struct Viewer {
     left: i32,
     view: RECT,
     wheel_rest: i32,
+    zoom_rest: i32,
+    /// Index in ZOOM_STEPS.
+    zoom: usize,
+    /// Selection made by Select All: only text is highlighted and copied, no blocks.
+    text_only: bool,
 
     sel_a: Pos,
     sel_b: Pos,
@@ -372,6 +388,7 @@ pub fn create(parent: HWND, path: &Path, show_flags: i32) -> Option<HWND> {
         dpi,
         fonts: Fonts {
             classic: std::ptr::null_mut(),
+            classic_link: std::ptr::null_mut(),
             rendered: std::ptr::null_mut(),
             rendered_link: std::ptr::null_mut(),
             status: std::ptr::null_mut(),
@@ -383,6 +400,9 @@ pub fn create(parent: HWND, path: &Path, show_flags: i32) -> Option<HWND> {
         left: 0,
         view: rect(0, 0, 0, 0),
         wheel_rest: 0,
+        zoom_rest: 0,
+        zoom: ZOOM_DEFAULT,
+        text_only: false,
         sel_a: Pos::default(),
         sel_b: Pos::default(),
         selecting: false,
@@ -448,6 +468,7 @@ pub fn search(hwnd: HWND, needle: &str, params: i32) -> bool {
             v.last_hit = Some(hit);
             v.sel_a = hit.start;
             v.sel_b = hit.end();
+            v.text_only = false;
             v.ensure_visible(hit.start, hit.end());
             v.invalidate();
             true
@@ -460,11 +481,7 @@ pub fn command(hwnd: HWND, cmd: i32, param: i32) -> bool {
     let Some(v) = viewer_of(hwnd) else { return false };
     match cmd {
         LC_COPY => v.copy_selection(),
-        LC_SELECTALL => {
-            v.sel_a = Pos::default();
-            v.sel_b = textops::end_pos(&v.lines);
-            v.invalidate();
-        }
+        LC_SELECTALL => v.select_all(),
         LC_SETPERCENT => {
             let max_top = (v.content_size().1 - v.view_h()).max(0);
             v.scroll_to(v.left, max_top * param.clamp(0, 100) / 100);
@@ -496,15 +513,54 @@ impl Viewer {
     fn make_fonts(&mut self) {
         self.fonts.delete();
         let s = &self.settings;
-        let pt = |size: i32| -((size * self.dpi + 36) / 72);
-        self.fonts.classic = make_font(&s.classic_font.face, pt(s.classic_font.size), false);
-        self.rendered_cell = (scale(s.block_width, self.dpi), scale(s.block_height, self.dpi));
-        let rh = if s.rendered_font.size > 0 { pt(s.rendered_font.size) } else { self.rendered_cell.1 };
+        // Text is zoomed, the status bar is not.
+        let cdpi = self.content_dpi();
+        let pt = |size: i32, dpi: i32| -((size * dpi + 36) / 72);
+        let ul = s.link_underline;
+        self.fonts.classic = make_font(&s.classic_font.face, pt(s.classic_font.size, cdpi), false);
+        self.fonts.classic_link = make_font(&s.classic_font.face, pt(s.classic_font.size, cdpi), ul);
+        self.rendered_cell = (scale(s.block_width, cdpi).max(1), scale(s.block_height, cdpi).max(1));
+        let rh = if s.rendered_font.size > 0 { pt(s.rendered_font.size, cdpi) } else { self.rendered_cell.1 };
         self.fonts.rendered = make_font(&s.rendered_font.face, rh, false);
-        self.fonts.rendered_link = make_font(&s.rendered_font.face, rh, true);
-        self.fonts.status = make_font(&s.status_font.face, pt(s.status_font.size), false);
+        self.fonts.rendered_link = make_font(&s.rendered_font.face, rh, ul);
+        self.fonts.status = make_font(&s.status_font.face, pt(s.status_font.size, self.dpi), false);
         self.classic_cell = text_metrics(self.fonts.classic);
         self.status_h = text_metrics(self.fonts.status).1 + scale(8, self.dpi);
+    }
+
+    /// DPI for the text, with zoom.
+    fn content_dpi(&self) -> i32 {
+        (self.dpi * ZOOM_STEPS[self.zoom] / 100).max(1)
+    }
+
+    fn set_zoom(&mut self, zoom: usize) {
+        let zoom = zoom.min(ZOOM_STEPS.len() - 1);
+        if zoom == self.zoom {
+            return;
+        }
+        // Keep the first visible line.
+        let row = self.top / self.cell().1.max(1);
+        self.zoom = zoom;
+        self.make_fonts();
+        self.top = row * self.cell().1;
+        self.layout();
+        self.invalidate();
+    }
+
+    fn zoom_by(&mut self, steps: i32) {
+        let z = (self.zoom as i32 + steps).clamp(0, ZOOM_STEPS.len() as i32 - 1);
+        self.set_zoom(z as usize);
+    }
+
+    fn select_all(&mut self) {
+        self.sel_a = Pos::default();
+        self.sel_b = textops::end_pos(&self.lines);
+        self.text_only = true;
+        self.invalidate();
+    }
+
+    fn has_selection(&self) -> bool {
+        self.sel_a != self.sel_b
     }
 
     /// Copy the character grid and the link spans out of the engine.
@@ -551,6 +607,7 @@ impl Viewer {
         self.left = 0;
         self.sel_a = Pos::default();
         self.sel_b = Pos::default();
+        self.text_only = false;
         self.last_hit = None;
         self.last_percent = -1;
         self.layout();
@@ -748,11 +805,19 @@ impl Viewer {
     }
 
     fn copy_selection(&self) {
-        let text = textops::selection_text(&self.lines, self.sel_a, self.sel_b);
+        let text = if self.text_only {
+            textops::text_only(&self.lines)
+        } else {
+            textops::selection_text(&self.lines, self.sel_a, self.sel_b)
+        };
+        self.copy_text(&text);
+    }
+
+    fn copy_text(&self, text: &str) {
         if text.is_empty() {
             return;
         }
-        let w = wide(&text);
+        let w = wide(text);
         unsafe {
             if OpenClipboard(self.hwnd) == 0 {
                 return;
@@ -879,6 +944,14 @@ impl Viewer {
         let (first, last) = self.visible_rows();
         let (cw, ch) = self.cell();
         for row in first..last {
+            if self.text_only {
+                let y = self.cell_y(row);
+                for (c0, c1) in textops::text_spans(&self.lines[row]) {
+                    let r = rect(self.cell_x(c0), y, self.cell_x(c1), y + ch);
+                    fill(dc, &r, self.pal.selection);
+                }
+                continue;
+            }
             if let Some((c0, c1)) = textops::row_range(self.sel_a, self.sel_b, row) {
                 let len = self.lines[row].len();
                 // A selected line break is shown as one extra cell.
@@ -930,7 +1003,9 @@ impl Viewer {
                         self.draw_run(dc, row, col, &line[col..c0], self.pal.text);
                     }
                     if c1 > c0 {
+                        SelectObject(dc, self.fonts.classic_link);
                         self.draw_run(dc, row, c0, &line[c0..c1], self.pal.link);
+                        SelectObject(dc, self.fonts.classic);
                     }
                     col = col.max(c1);
                 }
@@ -995,7 +1070,7 @@ impl Viewer {
         if !grid.has_blocks {
             return;
         }
-        let r = scale(self.settings.glow_radius, self.dpi);
+        let r = scale(self.settings.glow_radius, self.content_dpi());
         let (vw, vh) = (self.view_w(), self.view_h());
         if r <= 0 || vw <= 0 || vh <= 0 {
             return;
@@ -1023,11 +1098,12 @@ impl Viewer {
             }
         }
         mask.blur(r as usize);
-        self.blend_mask(dc, &mask, r as usize, self.pal.glow);
+        self.blend_mask(dc, &mask, r as usize, self.pal.glow, self.pal.glow_alpha as u32);
     }
 
-    /// Alpha-blend the part of `mask` that covers the window (offset `pad`) in `color`.
-    fn blend_mask(&self, dc: HDC, mask: &Mask, pad: usize, color: Color) {
+    /// Alpha-blend the part of `mask` that covers the window (offset `pad`) in `color`,
+    /// with the extra opacity `alpha` (0..=255).
+    fn blend_mask(&self, dc: HDC, mask: &Mask, pad: usize, color: Color, alpha: u32) {
         let (vw, vh) = (self.view_w(), self.view_h());
         let (cr, cg, cb) = (color & 0xFF, (color >> 8) & 0xFF, (color >> 16) & 0xFF);
         unsafe {
@@ -1047,7 +1123,7 @@ impl Viewer {
             for y in 0..vh as usize {
                 let row = &mask.data[(y + pad) * mask.width + pad..];
                 for x in 0..vw as usize {
-                    let a = row[x] as u32;
+                    let a = row[x] as u32 * alpha / 255;
                     // Premultiplied BGRA.
                     px[y * vw as usize + x] = (a << 24) | ((cr * a / 255) << 16) | ((cg * a / 255) << 8) | (cb * a / 255);
                 }
@@ -1192,6 +1268,15 @@ impl Viewer {
         }
     }
 
+    fn on_zoom_wheel(&mut self, delta: i32) {
+        self.zoom_rest += delta;
+        let steps = self.zoom_rest / 120;
+        if steps != 0 {
+            self.zoom_rest -= steps * 120;
+            self.zoom_by(steps);
+        }
+    }
+
     fn on_key(&mut self, vk: u16) {
         let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
         let (cw, ch) = self.cell();
@@ -1205,12 +1290,11 @@ impl Viewer {
             VK_END => self.scroll_to(0, i32::MAX / 2),
             VK_LEFT => self.scroll_to(self.left - cw * 4, self.top),
             VK_RIGHT => self.scroll_to(self.left + cw * 4, self.top),
-            0x41 if ctrl => {
-                self.sel_a = Pos::default();
-                self.sel_b = textops::end_pos(&self.lines);
-                self.invalidate();
-            }
+            0x41 if ctrl => self.select_all(),
             0x43 | VK_INSERT if ctrl => self.copy_selection(),
+            VK_OEM_PLUS | VK_ADD if ctrl => self.zoom_by(1),
+            VK_OEM_MINUS | VK_SUBTRACT if ctrl => self.zoom_by(-1),
+            0x30 | VK_NUMPAD0 if ctrl => self.set_zoom(ZOOM_DEFAULT),
             _ => {}
         }
     }
@@ -1233,6 +1317,7 @@ impl Viewer {
             let pos = self.pos_at(x, y);
             self.sel_a = pos;
             self.sel_b = pos;
+            self.text_only = false;
             self.selecting = true;
             self.press_link = self.link_at(x, y);
             self.invalidate();
@@ -1299,8 +1384,49 @@ impl Viewer {
         Deferred::None
     }
 
+    /// Grid cell (row, col) under a client point, if inside the text area.
+    fn cell_at(&self, x: i32, y: i32) -> Option<(usize, usize)> {
+        if !in_rect(&self.view, x, y) {
+            return None;
+        }
+        let (cw, ch) = self.cell();
+        let gy = y + self.top - self.margin();
+        let gx = x - self.origin_x();
+        if gy < 0 || gx < 0 {
+            return None;
+        }
+        Some(((gy / ch) as usize, (gx / cw) as usize))
+    }
+
+    /// Hand over links and status bar buttons, I-beam over text, arrow elsewhere.
     fn cursor_at(&self, x: i32, y: i32) -> *const u16 {
-        if self.status_item_at(x, y).is_some() || self.link_at(x, y).is_some() { IDC_HAND } else { IDC_ARROW }
+        if self.status_item_at(x, y).is_some() || self.link_at(x, y).is_some() {
+            return IDC_HAND;
+        }
+        match self.cell_at(x, y) {
+            Some((row, col)) if row < self.lines.len() && textops::is_text_at(&self.lines[row], col) => IDC_IBEAM,
+            _ => IDC_ARROW,
+        }
+    }
+
+    /// Right click or the menu key: `screen` = None means keyboard.
+    fn on_context_menu(&mut self, screen: Option<(i32, i32)>) -> Deferred {
+        let (sx, sy, link) = match screen {
+            Some((sx, sy)) => {
+                let mut pt = POINT { x: sx, y: sy };
+                unsafe { ScreenToClient(self.hwnd, &mut pt) };
+                if !in_rect(&self.view, pt.x, pt.y) {
+                    return Deferred::None;
+                }
+                (sx, sy, self.link_at(pt.x, pt.y))
+            }
+            None => {
+                let mut pt = POINT { x: self.view.left + self.margin(), y: self.view.top + self.margin() };
+                unsafe { ClientToScreen(self.hwnd, &mut pt) };
+                (pt.x, pt.y, None)
+            }
+        };
+        Deferred::ContextMenu(sx, sy, link)
     }
 }
 
@@ -1311,6 +1437,51 @@ impl Drop for Viewer {
 }
 
 // ---------------------------------------------------------------------------
+// Context menu of the text area (system popup menu, like the charset menu).
+
+fn show_context_menu(hwnd: HWND, x: i32, y: i32, link: Option<String>) {
+    let has_selection = match viewer_of(hwnd) {
+        Some(v) => v.has_selection(),
+        None => return,
+    };
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
+        let copy = wide("Copy\tCtrl+C");
+        let all = wide("Select All\tCtrl+A");
+        let copy_link = wide("Copy shortcut");
+        AppendMenuW(menu, MF_STRING | if has_selection { 0 } else { MF_GRAYED }, CMD_COPY, copy.as_ptr());
+        AppendMenuW(menu, MF_STRING, CMD_SELECT_ALL, all.as_ptr());
+        if link.is_some() {
+            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+            AppendMenuW(menu, MF_STRING, CMD_COPY_LINK, copy_link.as_ptr());
+        }
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+            x,
+            y,
+            0,
+            hwnd,
+            std::ptr::null(),
+        );
+        DestroyMenu(menu);
+        let Some(v) = viewer_of(hwnd) else { return };
+        match cmd as usize {
+            CMD_COPY => v.copy_selection(),
+            CMD_SELECT_ALL => v.select_all(),
+            CMD_COPY_LINK => {
+                if let Some(url) = &link {
+                    v.copy_text(url);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 // Charset menu: the system popup menu. Hypothesis (to check in TC): Total Commander
 // in dark mode switches its process to dark menus, so this menu follows the TC theme.
 // The plugin does not change the process-wide menu mode itself.
@@ -1366,6 +1537,7 @@ fn run_deferred(hwnd: HWND, d: Deferred) {
     match d {
         Deferred::None => {}
         Deferred::CharsetMenu(x, y) => show_charset_menu(hwnd, x, y),
+        Deferred::ContextMenu(x, y, link) => show_context_menu(hwnd, x, y, link),
         Deferred::OpenUrl(url) => {
             let op = wide("open");
             let u = wide(&url);
@@ -1411,8 +1583,12 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
             let v = viewer_of(hwnd)?;
             let delta = ((wparam >> 16) & 0xFFFF) as u16 as i16 as i32;
-            let shift = (wparam & 0xFFFF) as u32 & MK_SHIFT_FLAG != 0;
-            v.on_wheel(delta, msg == WM_MOUSEHWHEEL || shift);
+            let keys = (wparam & 0xFFFF) as u32;
+            if msg == WM_MOUSEWHEEL && keys & MK_CONTROL_FLAG != 0 {
+                v.on_zoom_wheel(delta);
+            } else {
+                v.on_wheel(delta, msg == WM_MOUSEHWHEEL || keys & MK_SHIFT_FLAG != 0);
+            }
             Some(0)
         }
         WM_KEYDOWN => {
@@ -1472,6 +1648,12 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
                 SetCursor(LoadCursorW(std::ptr::null_mut(), v.cursor_at(pt.x, pt.y)));
             }
             Some(1)
+        }
+        WM_CONTEXTMENU => {
+            let screen = if lparam == -1 { None } else { Some(lparam_xy(lparam)) };
+            let d = viewer_of(hwnd)?.on_context_menu(screen);
+            run_deferred(hwnd, d);
+            Some(0)
         }
         WM_NCDESTROY => {
             let p = unsafe { get_ptr(hwnd) };
