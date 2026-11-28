@@ -1,4 +1,4 @@
-name: Build
+name: Prerelease
 
 on:
   workflow_dispatch
@@ -65,5 +65,5 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: "NFOLister-bin-${{ steps.getdate.outputs.current_date_time }}"
+          name: "NFOLister-pre-${{ steps.getdate.outputs.current_date_time }}"
           path: dist/*
