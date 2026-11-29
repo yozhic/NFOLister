@@ -1,15 +1,27 @@
-//! Plugin settings: names of ini keys, default values and parsing.
+//! Plugin settings: ini sections and keys, default values, colour themes and parsing.
 //! Platform independent. Reading and writing of ini files is in `ini.rs`.
+//!
+//! NFOLister.ini:
+//!   [Main]       view settings (Mode, Charset, Zoom, fonts, glow, UITheme)
+//!   [StatusBar]  status bar font and colours
+//!   [Themes]     TCPanelsShow, Current (the selected colour theme)
+//!   [Theme1]…[Theme8]  user colour themes: Name, Show, Light*/Dark* colours
 
 use infekt_core::nfo_data::NfoCharset;
 
-/// Section name in every settings file.
-pub const SECTION: &str = "NFOLister";
+pub const SEC_MAIN: &str = "Main";
+pub const SEC_STATUS: &str = "StatusBar";
+pub const SEC_THEMES: &str = "Themes";
 
 pub const KEY_MODE: &str = "Mode";
 pub const KEY_CHARSET: &str = "Charset";
-pub const KEY_THEME: &str = "Theme";
+pub const KEY_UI_THEME: &str = "UITheme";
 pub const KEY_ZOOM: &str = "Zoom";
+/// [Themes] Current = default | tc-panels | 1…8
+pub const KEY_CURRENT_THEME: &str = "Current";
+
+/// Number of [ThemeN] sections read from the ini.
+pub const MAX_INI_THEMES: u8 = 8;
 
 /// Zoom limits and steps, in percent.
 pub const ZOOM_MIN: i32 = 30;
@@ -57,20 +69,21 @@ impl ViewMode {
     }
 }
 
+/// Light or dark user interface ([Main] UITheme).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ThemeChoice {
+pub enum UiTheme {
     /// As in Total Commander: the lcp_darkmode flag from Lister (TC 10+).
     Tc,
     Light,
     Dark,
 }
 
-impl ThemeChoice {
-    pub fn parse(s: &str) -> Option<ThemeChoice> {
+impl UiTheme {
+    pub fn parse(s: &str) -> Option<UiTheme> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "tc" | "auto" => Some(ThemeChoice::Tc),
-            "light" => Some(ThemeChoice::Light),
-            "dark" => Some(ThemeChoice::Dark),
+            "tc" | "auto" => Some(UiTheme::Tc),
+            "light" => Some(UiTheme::Light),
+            "dark" => Some(UiTheme::Dark),
             _ => None,
         }
     }
@@ -94,11 +107,18 @@ pub fn charset_index(key: &str) -> Option<usize> {
     CHARSETS.iter().position(|(k, _, _)| *k == key)
 }
 
+// ---------------------------------------------------------------------------
+// Colours
+
 /// Colour as 0x00BBGGRR (Windows COLORREF).
 pub type Color = u32;
 
 pub const fn rgb(r: u8, g: u8, b: u8) -> Color {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+}
+
+fn channels(c: Color) -> (u8, u8, u8) {
+    (c as u8, (c >> 8) as u8, (c >> 16) as u8)
 }
 
 /// Parse "#RRGGBB" or "RRGGBB".
@@ -124,6 +144,18 @@ pub fn parse_rgba(s: &str) -> Option<(Color, u8)> {
     }
 }
 
+/// Colour from wincmd.ini: a COLORREF (0x00BBGGRR) written as a decimal number
+/// ("2105376") or as Delphi hex ("$0000EA"). Negative values ("-1") mean "not set".
+pub fn parse_tc_color(s: &str) -> Option<Color> {
+    let t = s.trim();
+    let v = if let Some(h) = t.strip_prefix('$').or_else(|| t.strip_prefix("0x")).or_else(|| t.strip_prefix("0X")) {
+        i64::from_str_radix(h, 16).ok()?
+    } else {
+        t.parse::<i64>().ok()?
+    };
+    (0..=0xFF_FFFF).contains(&v).then_some(v as Color)
+}
+
 /// Mix two colours: `t` = 0..=255 share of `b`.
 pub fn mix(a: Color, b: Color, t: u32) -> Color {
     let ch = |c: Color, shift: u32| (c >> shift) & 0xFF;
@@ -131,70 +163,96 @@ pub fn mix(a: Color, b: Color, t: u32) -> Color {
     m(0) | (m(8) << 8) | (m(16) << 16)
 }
 
-/// Colours of one theme.
+/// Change the HSL luminance by `delta` on the Windows scale 0…240 (the scale
+/// of the Windows colour dialog and of ColorRGBToHLS). Hue and saturation stay.
+pub fn shift_luminance(c: Color, delta: i32) -> Color {
+    let (r, g, b) = channels(c);
+    let (r, g, b) = (r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) / 2.0;
+    let d = max - min;
+    let (h, s) = if d == 0.0 {
+        (0.0, 0.0)
+    } else {
+        let s = if l > 0.5 { d / (2.0 - max - min) } else { d / (max + min) };
+        let h = if max == r {
+            (g - b) / d + if g < b { 6.0 } else { 0.0 }
+        } else if max == g {
+            (b - r) / d + 2.0
+        } else {
+            (r - g) / d + 4.0
+        } / 6.0;
+        (h, s)
+    };
+    let l = (l + delta as f64 / 240.0).clamp(0.0, 1.0);
+
+    let to_byte = |v: f64| (v * 255.0).round().clamp(0.0, 255.0) as u8;
+    if s == 0.0 {
+        let v = to_byte(l);
+        return rgb(v, v, v);
+    }
+    let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s };
+    let p = 2.0 * l - q;
+    let hue = |mut t: f64| {
+        if t < 0.0 {
+            t += 1.0;
+        }
+        if t > 1.0 {
+            t -= 1.0;
+        }
+        if t < 1.0 / 6.0 {
+            p + (q - p) * 6.0 * t
+        } else if t < 0.5 {
+            q
+        } else if t < 2.0 / 3.0 {
+            p + (q - p) * (2.0 / 3.0 - t) * 6.0
+        } else {
+            p
+        }
+    };
+    rgb(to_byte(hue(h + 1.0 / 3.0)), to_byte(hue(h)), to_byte(hue(h - 1.0 / 3.0)))
+}
+
+/// Colours of the text area for one UI theme (light or dark).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Palette {
+pub struct ViewPalette {
     pub back: Color,
     pub text: Color,
     pub block: Color,
     pub link: Color,
     pub selection_back: Color,
     pub selection_text: Color,
-    pub status_back: Color,
-    pub status_text: Color,
-    pub status_active_back: Color,
-    pub status_active_text: Color,
-    pub status_border: Color,
     pub glow: Color,
     /// Glow intensity: alpha of the CSS colour #RRGGBBAA.
     pub glow_alpha: u8,
 }
 
-/// Ini key suffixes, the same for both themes: LightBack, DarkBack, ...
-pub const PALETTE_KEYS: &[&str] = &[
-    "Back",
-    "Text",
-    "Block",
-    "Link",
-    "SelectionBack",
-    "SelectionText",
-    "StatusBack",
-    "StatusText",
-    "StatusActiveBack",
-    "StatusActiveText",
-    "StatusBorder",
-];
+/// Ini key suffixes of ViewPalette (after "Light" / "Dark"); Glow is parsed separately.
+const VIEW_KEYS: &[&str] = &["Back", "Text", "Block", "Link", "SelectionBack", "SelectionText"];
 
-impl Palette {
-    pub const LIGHT: Palette = Palette {
+impl ViewPalette {
+    /// Theme "Default", light.
+    pub const LIGHT: ViewPalette = ViewPalette {
         back: rgb(0xFF, 0xFF, 0xFF),
         text: rgb(0x00, 0x00, 0x00),
         block: rgb(0x20, 0x20, 0x20),
         link: rgb(0x06, 0x45, 0xAD),
         selection_back: rgb(0xAD, 0xD6, 0xFF),
         selection_text: rgb(0x00, 0x00, 0x00),
-        status_back: rgb(0xF0, 0xF0, 0xF0),
-        status_text: rgb(0x1A, 0x1A, 0x1A),
-        status_active_back: rgb(0xD0, 0xD8, 0xE4),
-        status_active_text: rgb(0x00, 0x00, 0x00),
-        status_border: rgb(0xC8, 0xC8, 0xC8),
         // iNFekt default blur colour: 50 % grey (crates/infekt/src/settings.rs:32).
         glow: rgb(0x80, 0x80, 0x80),
         glow_alpha: 0xFF,
     };
 
-    pub const DARK: Palette = Palette {
+    /// Theme "Default", dark.
+    pub const DARK: ViewPalette = ViewPalette {
         back: rgb(0x1E, 0x1E, 0x1E),
         text: rgb(0xD4, 0xD4, 0xD4),
         block: rgb(0xC8, 0xC8, 0xC8),
         link: rgb(0x6C, 0xB4, 0xFF),
         selection_back: rgb(0x26, 0x4F, 0x78),
         selection_text: rgb(0xFF, 0xFF, 0xFF),
-        status_back: rgb(0x2B, 0x2B, 0x2B),
-        status_text: rgb(0xE0, 0xE0, 0xE0),
-        status_active_back: rgb(0x3F, 0x4A, 0x5A),
-        status_active_text: rgb(0xFF, 0xFF, 0xFF),
-        status_border: rgb(0x3A, 0x3A, 0x3A),
         glow: rgb(0x4A, 0x6A, 0x8A),
         glow_alpha: 0xFF,
     };
@@ -206,15 +264,153 @@ impl Palette {
             2 => &mut self.block,
             3 => &mut self.link,
             4 => &mut self.selection_back,
-            5 => &mut self.selection_text,
-            6 => &mut self.status_back,
-            7 => &mut self.status_text,
-            8 => &mut self.status_active_back,
-            9 => &mut self.status_active_text,
-            _ => &mut self.status_border,
+            _ => &mut self.selection_text,
+        }
+    }
+
+    /// Overlay the keys `{prefix}Back`, … of one section on this palette.
+    fn read(&mut self, prefix: &str, get: &dyn Fn(&str) -> Option<String>) {
+        for (i, suffix) in VIEW_KEYS.iter().enumerate() {
+            if let Some(c) = get(&format!("{prefix}{suffix}")).and_then(|v| parse_color(&v)) {
+                *self.slot(i) = c;
+            }
+        }
+        if let Some((c, a)) = get(&format!("{prefix}Glow")).and_then(|v| parse_rgba(&v)) {
+            self.glow = c;
+            self.glow_alpha = a;
         }
     }
 }
+
+/// Colours of the status bar (and of the zoom slider) for one UI theme.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StatusPalette {
+    pub back: Color,
+    pub text: Color,
+    pub active_back: Color,
+    pub active_text: Color,
+    pub border: Color,
+}
+
+const STATUS_KEYS: &[&str] = &["Back", "Text", "ActiveBack", "ActiveText", "Border"];
+
+impl StatusPalette {
+    pub const LIGHT: StatusPalette = StatusPalette {
+        back: rgb(0xF0, 0xF0, 0xF0),
+        text: rgb(0x1A, 0x1A, 0x1A),
+        active_back: rgb(0xD0, 0xD8, 0xE4),
+        active_text: rgb(0x00, 0x00, 0x00),
+        border: rgb(0xC8, 0xC8, 0xC8),
+    };
+
+    pub const DARK: StatusPalette = StatusPalette {
+        back: rgb(0x2B, 0x2B, 0x2B),
+        text: rgb(0xE0, 0xE0, 0xE0),
+        active_back: rgb(0x3F, 0x4A, 0x5A),
+        active_text: rgb(0xFF, 0xFF, 0xFF),
+        border: rgb(0x3A, 0x3A, 0x3A),
+    };
+
+    fn slot(&mut self, i: usize) -> &mut Color {
+        match i {
+            0 => &mut self.back,
+            1 => &mut self.text,
+            2 => &mut self.active_back,
+            3 => &mut self.active_text,
+            _ => &mut self.border,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Colour themes
+
+/// Which colour theme: built-in "Default", "TC Panels" from wincmd.ini, or [ThemeN].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThemeId {
+    Default,
+    TcPanels,
+    Ini(u8),
+}
+
+impl ThemeId {
+    pub fn key(self) -> String {
+        match self {
+            ThemeId::Default => "default".into(),
+            ThemeId::TcPanels => "tc-panels".into(),
+            ThemeId::Ini(n) => n.to_string(),
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<ThemeId> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "default" => Some(ThemeId::Default),
+            "tc-panels" | "tcpanels" => Some(ThemeId::TcPanels),
+            v => v.parse::<u8>().ok().filter(|n| (1..=MAX_INI_THEMES).contains(n)).map(ThemeId::Ini),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Theme {
+    pub id: ThemeId,
+    pub name: String,
+    pub light: ViewPalette,
+    pub dark: ViewPalette,
+}
+
+/// Theme "TC Panels": colours of Total Commander's Lister from wincmd.ini
+/// ([Lister] and [ListerDark]). `tc(section, key)` reads wincmd.ini.
+/// Block and glow: FgColor with luminance +31 (light) / −11 (dark) on the
+/// 0…240 scale, glow alpha AA.
+pub fn tc_panels_theme(tc: &dyn Fn(&str, &str) -> Option<String>) -> Theme {
+    const GLOW_ALPHA: u8 = 0xAA;
+    let part = |sec: &str, d: &ViewPalette, lum: i32| -> ViewPalette {
+        let get = |k: &str| tc(sec, k).and_then(|v| parse_tc_color(&v));
+        let fg = get("FgColor");
+        let block = fg.map(|c| shift_luminance(c, lum)).unwrap_or(d.block);
+        ViewPalette {
+            back: get("BgColor").unwrap_or(d.back),
+            text: fg.unwrap_or(d.text),
+            block,
+            link: get("LinkColor").unwrap_or(d.link),
+            selection_back: get("BgSelColor").unwrap_or(d.selection_back),
+            selection_text: get("FgSelColor").unwrap_or(d.selection_text),
+            glow: block,
+            glow_alpha: GLOW_ALPHA,
+        }
+    };
+    // Defaults when wincmd.ini has no value.
+    let light_default = ViewPalette {
+        back: rgb(0xFF, 0xFF, 0xFF),
+        text: rgb(0x00, 0x00, 0x00),
+        block: rgb(0x20, 0x20, 0x20),
+        link: rgb(0x00, 0x00, 0x80),
+        selection_back: rgb(0x00, 0x00, 0x00),
+        selection_text: rgb(0xFF, 0xFF, 0xFF),
+        glow: rgb(0x20, 0x20, 0x20),
+        glow_alpha: GLOW_ALPHA,
+    };
+    let dark_default = ViewPalette {
+        back: rgb(0x20, 0x20, 0x20),
+        text: rgb(0xDC, 0xDC, 0xDC),
+        block: rgb(0xC8, 0xC8, 0xC8),
+        link: rgb(0x80, 0x80, 0xFF),
+        selection_back: rgb(0xDC, 0xDC, 0xDC),
+        selection_text: rgb(0x20, 0x20, 0x20),
+        glow: rgb(0xC8, 0xC8, 0xC8),
+        glow_alpha: GLOW_ALPHA,
+    };
+    Theme {
+        id: ThemeId::TcPanels,
+        name: "TC Panels".into(),
+        light: part("Lister", &light_default, 31),
+        dark: part("ListerDark", &dark_default, -11),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Settings
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FontSpec {
@@ -228,12 +424,9 @@ pub struct Settings {
     pub mode: ViewMode,
     /// Index in CHARSETS.
     pub charset: usize,
-    pub theme: ThemeChoice,
-    pub light: Palette,
-    pub dark: Palette,
+    pub ui_theme: UiTheme,
     pub classic_font: FontSpec,
     pub rendered_font: FontSpec,
-    pub status_font: FontSpec,
     /// Size of one character cell in rendered mode, in pixels at 96 DPI.
     pub block_width: i32,
     pub block_height: i32,
@@ -245,6 +438,20 @@ pub struct Settings {
     pub zoom: i32,
     /// Underline links.
     pub link_underline: bool,
+
+    pub status_font: FontSpec,
+    pub status_light: StatusPalette,
+    pub status_dark: StatusPalette,
+
+    /// Themes shown in the menu, in menu order: Default, TC Panels (if shown),
+    /// then [Theme1]…[Theme8] with Show=1.
+    pub themes: Vec<Theme>,
+    /// Selected theme; always one of `themes`.
+    pub theme: ThemeId,
+}
+
+fn default_theme() -> Theme {
+    Theme { id: ThemeId::Default, name: "Default".into(), light: ViewPalette::LIGHT, dark: ViewPalette::DARK }
 }
 
 impl Default for Settings {
@@ -252,12 +459,9 @@ impl Default for Settings {
         Settings {
             mode: ViewMode::Rendered,
             charset: 0,
-            theme: ThemeChoice::Tc,
-            light: Palette::LIGHT,
-            dark: Palette::DARK,
+            ui_theme: UiTheme::Tc,
             classic_font: FontSpec { face: "Consolas".into(), size: 10 },
             rendered_font: FontSpec { face: "Consolas".into(), size: 0 },
-            status_font: FontSpec { face: "Segoe UI".into(), size: 9 },
             block_width: 7,
             block_height: 12,
             glow: true,
@@ -265,91 +469,123 @@ impl Default for Settings {
             glow_radius: 15,
             zoom: ZOOM_DEFAULT,
             link_underline: true,
+            status_font: FontSpec { face: "Segoe UI".into(), size: 9 },
+            status_light: StatusPalette::LIGHT,
+            status_dark: StatusPalette::DARK,
+            themes: vec![default_theme()],
+            theme: ThemeId::Default,
         }
     }
 }
 
 impl Settings {
-    /// Build settings from a key lookup. Unknown or bad values fall back to defaults.
-    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Settings {
+    /// Build settings. `get(section, key)` reads NFOLister.ini, `tc(section, key)`
+    /// reads wincmd.ini. Missing, empty or bad values fall back to defaults.
+    pub fn from_lookup(get: impl Fn(&str, &str) -> Option<String>, tc: impl Fn(&str, &str) -> Option<String>) -> Settings {
+        let get = |sec: &str, key: &str| get(sec, key).filter(|v| !v.trim().is_empty());
         let mut s = Settings::default();
-        let int = |key: &str, min: i32, max: i32| -> Option<i32> {
-            get(key)
+        let int = |sec: &str, key: &str, min: i32, max: i32| -> Option<i32> {
+            get(sec, key)
                 .and_then(|v| v.trim().parse::<i32>().ok())
                 .filter(|v| (min..=max).contains(v))
         };
+        let font = |sec: &str, face_key: &str, size_key: &str, f: &mut FontSpec| {
+            if let Some(face) = get(sec, face_key).map(|v| v.trim().to_string()).filter(|v| v.len() < 32) {
+                f.face = face;
+            }
+            if let Some(size) = int(sec, size_key, 0, 72) {
+                f.size = size;
+            }
+        };
 
-        if let Some(m) = get(KEY_MODE).and_then(|v| ViewMode::parse(&v)) {
+        // [Main]
+        if let Some(m) = get(SEC_MAIN, KEY_MODE).and_then(|v| ViewMode::parse(&v)) {
             s.mode = m;
         }
-        if let Some(c) = get(KEY_CHARSET).and_then(|v| charset_index(&v)) {
+        if let Some(c) = get(SEC_MAIN, KEY_CHARSET).and_then(|v| charset_index(&v)) {
             s.charset = c;
         }
-        if let Some(t) = get(KEY_THEME).and_then(|v| ThemeChoice::parse(&v)) {
-            s.theme = t;
+        if let Some(t) = get(SEC_MAIN, KEY_UI_THEME).and_then(|v| UiTheme::parse(&v)) {
+            s.ui_theme = t;
         }
-
-        for (prefix, palette) in [("Light", &mut s.light), ("Dark", &mut s.dark)] {
-            // Names of 0.3.0 and earlier, still read (the new names win).
-            if let Some(c) = get(&format!("{prefix}Selection")).and_then(|v| parse_color(&v)) {
-                palette.selection_back = c;
-            }
-            if let Some(c) = get(&format!("{prefix}StatusActive")).and_then(|v| parse_color(&v)) {
-                palette.status_active_back = c;
-            }
-            for (i, suffix) in PALETTE_KEYS.iter().enumerate() {
-                if let Some(c) = get(&format!("{prefix}{suffix}")).and_then(|v| parse_color(&v)) {
-                    *palette.slot(i) = c;
-                }
-            }
-            if let Some((c, a)) = get(&format!("{prefix}Glow")).and_then(|v| parse_rgba(&v)) {
-                palette.glow = c;
-                palette.glow_alpha = a;
-            }
-        }
-
-        for (prefix, font) in [
-            ("ClassicFont", &mut s.classic_font),
-            ("RenderedFont", &mut s.rendered_font),
-            ("StatusFont", &mut s.status_font),
-        ] {
-            if let Some(face) = get(prefix).map(|v| v.trim().to_string()).filter(|v| !v.is_empty() && v.len() < 32) {
-                font.face = face;
-            }
-            if let Some(size) = int(&format!("{prefix}Size"), 0, 72) {
-                font.size = size;
-            }
-        }
+        font(SEC_MAIN, "ClassicFont", "ClassicFontSize", &mut s.classic_font);
+        font(SEC_MAIN, "RenderedFont", "RenderedFontSize", &mut s.rendered_font);
         if s.classic_font.size == 0 {
             s.classic_font.size = 10;
         }
+        if let Some(v) = int(SEC_MAIN, "BlockWidth", 2, 64) {
+            s.block_width = v;
+        }
+        if let Some(v) = int(SEC_MAIN, "BlockHeight", 2, 128) {
+            s.block_height = v;
+        }
+        if let Some(v) = int(SEC_MAIN, "Glow", 0, 1) {
+            s.glow = v == 1;
+        }
+        if let Some(v) = int(SEC_MAIN, "GlowRadius", 0, 64) {
+            s.glow_radius = v;
+        }
+        if let Some(v) = int(SEC_MAIN, KEY_ZOOM, 1, 10_000) {
+            s.zoom = clamp_zoom(v);
+        }
+        if let Some(v) = int(SEC_MAIN, "LinkUnderline", 0, 1) {
+            s.link_underline = v == 1;
+        }
+
+        // [StatusBar]
+        font(SEC_STATUS, "Font", "FontSize", &mut s.status_font);
         if s.status_font.size == 0 {
             s.status_font.size = 9;
         }
+        for (prefix, pal) in [("Light", &mut s.status_light), ("Dark", &mut s.status_dark)] {
+            for (i, suffix) in STATUS_KEYS.iter().enumerate() {
+                if let Some(c) = get(SEC_STATUS, &format!("{prefix}{suffix}")).and_then(|v| parse_color(&v)) {
+                    *pal.slot(i) = c;
+                }
+            }
+        }
 
-        if let Some(v) = int("BlockWidth", 2, 64) {
-            s.block_width = v;
+        // [Themes] and [ThemeN]
+        if int(SEC_THEMES, "TCPanelsShow", 0, 1) != Some(0) {
+            s.themes.push(tc_panels_theme(&tc));
         }
-        if let Some(v) = int("BlockHeight", 2, 128) {
-            s.block_height = v;
+        for n in 1..=MAX_INI_THEMES {
+            let sec = format!("Theme{n}");
+            let show = match int(&sec, "Show", 0, 1) {
+                Some(v) => v == 1,
+                // No Show key: shown if the section has a name.
+                None => get(&sec, "Name").is_some(),
+            };
+            if !show {
+                continue;
+            }
+            let g = |k: &str| get(&sec, k);
+            let mut light = ViewPalette::LIGHT;
+            let mut dark = ViewPalette::DARK;
+            light.read("Light", &g);
+            dark.read("Dark", &g);
+            let name = g("Name").map(|v| v.trim().to_string()).unwrap_or_else(|| format!("Theme {n}"));
+            s.themes.push(Theme { id: ThemeId::Ini(n), name, light, dark });
         }
-        if let Some(v) = int("Glow", 0, 1) {
-            s.glow = v == 1;
-        }
-        if let Some(v) = int("GlowRadius", 0, 64) {
-            s.glow_radius = v;
-        }
-        if let Some(v) = int(KEY_ZOOM, 1, 10_000) {
-            s.zoom = clamp_zoom(v);
-        }
-        if let Some(v) = int("LinkUnderline", 0, 1) {
-            s.link_underline = v == 1;
+        if let Some(id) = get(SEC_THEMES, KEY_CURRENT_THEME).and_then(|v| ThemeId::parse(&v)) {
+            if s.themes.iter().any(|t| t.id == id) {
+                s.theme = id;
+            }
         }
         s
     }
 
-    pub fn palette(&self, dark: bool) -> Palette {
-        if dark { self.dark } else { self.light }
+    pub fn current_theme(&self) -> &Theme {
+        self.themes.iter().find(|t| t.id == self.theme).unwrap_or(&self.themes[0])
+    }
+
+    pub fn view_palette(&self, dark: bool) -> ViewPalette {
+        let t = self.current_theme();
+        if dark { t.dark } else { t.light }
+    }
+
+    pub fn status_palette(&self, dark: bool) -> StatusPalette {
+        if dark { self.status_dark } else { self.status_light }
     }
 }
 
@@ -358,9 +594,23 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    fn settings(pairs: &[(&str, &str)]) -> Settings {
-        let map: HashMap<String, String> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        Settings::from_lookup(|k| map.get(k).cloned())
+    type Ini = HashMap<(String, String), String>;
+
+    fn ini(pairs: &[(&str, &str, &str)]) -> Ini {
+        pairs.iter().map(|(s, k, v)| ((s.to_string(), k.to_string()), v.to_string())).collect()
+    }
+
+    fn settings_with(main: &[(&str, &str, &str)], tc: &[(&str, &str, &str)]) -> Settings {
+        let m = ini(main);
+        let t = ini(tc);
+        Settings::from_lookup(
+            |s, k| m.get(&(s.to_string(), k.to_string())).cloned(),
+            |s, k| t.get(&(s.to_string(), k.to_string())).cloned(),
+        )
+    }
+
+    fn settings(main: &[(&str, &str, &str)]) -> Settings {
+        settings_with(main, &[])
     }
 
     #[test]
@@ -368,52 +618,176 @@ mod tests {
         let s = settings(&[]);
         assert_eq!(s.mode, ViewMode::Rendered);
         assert_eq!(s.charset, 0);
-        assert_eq!(s.theme, ThemeChoice::Tc);
-        assert_eq!(s.light, Palette::LIGHT);
+        assert_eq!(s.ui_theme, UiTheme::Tc);
+        assert_eq!(s.theme, ThemeId::Default);
+        // Default + TC Panels (shown by default).
+        assert_eq!(s.themes.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Default", "TC Panels"]);
+        assert_eq!(s.view_palette(false), ViewPalette::LIGHT);
+        assert_eq!(s.status_palette(true), StatusPalette::DARK);
     }
 
     #[test]
-    fn parse_values() {
+    fn main_and_status_bar() {
         let s = settings(&[
-            ("Mode", "Classic"),
-            ("Charset", "UTF-8"),
-            ("Theme", "dark"),
-            ("DarkBack", "#102030"),
-            ("LightText", "bad"),
-            ("ClassicFont", "Lucida Console"),
-            ("ClassicFontSize", "12"),
-            ("BlockWidth", "8"),
-            ("BlockHeight", "1000"),
-            ("Glow", "0"),
-            ("GlowRadius", "20"),
-            ("LightGlow", "#01020380"),
-            ("DarkGlow", "#0a0b0c"),
-            ("LinkUnderline", "0"),
-            ("Zoom", "120"),
-            ("LightSelection", "#111111"),
-            ("DarkSelection", "#222222"),
-            ("DarkSelectionBack", "#333333"),
-            ("LightStatusActiveText", "#444444"),
+            ("Main", "Mode", "Classic"),
+            ("Main", "Charset", "UTF-8"),
+            ("Main", "UITheme", "dark"),
+            ("Main", "ClassicFont", "Lucida Console"),
+            ("Main", "ClassicFontSize", "12"),
+            ("Main", "BlockWidth", "8"),
+            ("Main", "BlockHeight", "1000"),
+            ("Main", "Glow", "0"),
+            ("Main", "GlowRadius", "20"),
+            ("Main", "LinkUnderline", "0"),
+            ("Main", "Zoom", "120"),
+            ("StatusBar", "Font", "Tahoma"),
+            ("StatusBar", "FontSize", "11"),
+            ("StatusBar", "LightActiveText", "#444444"),
+            ("StatusBar", "DarkBorder", "#010203"),
+            // Old single-section keys are not read any more.
+            ("NFOLister", "Mode", "rendered"),
         ]);
         assert_eq!(s.mode, ViewMode::Classic);
         assert_eq!(CHARSETS[s.charset].0, "utf-8");
-        assert_eq!(s.theme, ThemeChoice::Dark);
-        assert_eq!(s.dark.back, rgb(0x10, 0x20, 0x30));
-        assert_eq!(s.light.text, Palette::LIGHT.text);
+        assert_eq!(s.ui_theme, UiTheme::Dark);
         assert_eq!(s.classic_font, FontSpec { face: "Lucida Console".into(), size: 12 });
-        assert_eq!(s.block_width, 8);
-        assert_eq!(s.block_height, 12);
+        assert_eq!((s.block_width, s.block_height), (8, 12));
         assert!(!s.glow);
         assert_eq!(s.glow_radius, 20);
-        assert_eq!((s.light.glow, s.light.glow_alpha), (rgb(1, 2, 3), 0x80));
-        assert_eq!((s.dark.glow, s.dark.glow_alpha), (rgb(10, 11, 12), 0xFF));
         assert!(!s.link_underline);
         assert_eq!(s.zoom, 120);
-        assert_eq!(s.light.selection_back, rgb(0x11, 0x11, 0x11));
-        assert_eq!(s.dark.selection_back, rgb(0x33, 0x33, 0x33));
-        assert_eq!(s.light.status_active_text, rgb(0x44, 0x44, 0x44));
-        assert_eq!(settings(&[("Zoom", "5000")]).zoom, ZOOM_MAX);
-        assert_eq!(settings(&[("Zoom", "bad")]).zoom, ZOOM_DEFAULT);
+        assert_eq!(s.status_font, FontSpec { face: "Tahoma".into(), size: 11 });
+        assert_eq!(s.status_light.active_text, rgb(0x44, 0x44, 0x44));
+        assert_eq!(s.status_dark.border, rgb(1, 2, 3));
+        assert_eq!(settings(&[("Main", "Zoom", "5000")]).zoom, ZOOM_MAX);
+        assert_eq!(settings(&[("Main", "Zoom", "bad")]).zoom, ZOOM_DEFAULT);
+    }
+
+    #[test]
+    fn ini_themes() {
+        let s = settings(&[
+            ("Themes", "TCPanelsShow", "0"),
+            ("Themes", "Current", "3"),
+            ("Theme1", "Name", "DOS"),
+            ("Theme1", "Show", "1"),
+            ("Theme1", "LightBack", "#102030"),
+            ("Theme1", "DarkGlow", "#01020380"),
+            ("Theme1", "DarkText", ""),
+            ("Theme2", "Name", "Hidden"),
+            ("Theme2", "Show", "0"),
+            ("Theme3", "Show", "1"),
+            ("Theme9", "Name", "Too far"),
+        ]);
+        let names: Vec<&str> = s.themes.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["Default", "DOS", "Theme 3"]);
+        assert_eq!(s.theme, ThemeId::Ini(3));
+        let dos = &s.themes[1];
+        assert_eq!(dos.light.back, rgb(0x10, 0x20, 0x30));
+        // Missing or empty keys come from Default.
+        assert_eq!(dos.light.text, ViewPalette::LIGHT.text);
+        assert_eq!(dos.dark.text, ViewPalette::DARK.text);
+        assert_eq!((dos.dark.glow, dos.dark.glow_alpha), (rgb(1, 2, 3), 0x80));
+    }
+
+    #[test]
+    fn current_theme_must_exist() {
+        let s = settings(&[("Themes", "Current", "2"), ("Theme2", "Name", "X"), ("Theme2", "Show", "0")]);
+        assert_eq!(s.theme, ThemeId::Default);
+        let s = settings(&[("Themes", "Current", "tc-panels"), ("Themes", "TCPanelsShow", "0")]);
+        assert_eq!(s.theme, ThemeId::Default);
+        let s = settings(&[("Themes", "Current", "tc-panels")]);
+        assert_eq!(s.theme, ThemeId::TcPanels);
+    }
+
+    #[test]
+    fn tc_panels_from_wincmd() {
+        let s = settings_with(
+            &[],
+            &[
+                ("Lister", "BgColor", "16777215"),
+                ("Lister", "FgColor", "0"),
+                ("Lister", "LinkColor", "$800000"),
+                ("ListerDark", "FgColor", "14474460"),
+                ("ListerDark", "BgSelColor", "-1"),
+            ],
+        );
+        let t = s.themes.iter().find(|t| t.id == ThemeId::TcPanels).unwrap();
+        assert_eq!(t.light.back, rgb(0xFF, 0xFF, 0xFF));
+        assert_eq!(t.light.text, 0);
+        // $800000 is BGR: blue 0x80.
+        assert_eq!(t.light.link, rgb(0x00, 0x00, 0x80));
+        // Black + 31/240 luminance.
+        assert_eq!(t.light.block, rgb(33, 33, 33));
+        assert_eq!((t.light.glow, t.light.glow_alpha), (rgb(33, 33, 33), 0xAA));
+        // Missing keys: table defaults.
+        assert_eq!(t.light.selection_back, rgb(0, 0, 0));
+        assert_eq!(t.dark.back, rgb(0x20, 0x20, 0x20));
+        assert_eq!(t.dark.text, rgb(0xDC, 0xDC, 0xDC));
+        // #DCDCDC − 11/240 luminance.
+        assert_eq!(t.dark.block, rgb(208, 208, 208));
+        assert_eq!(t.dark.selection_back, rgb(0xDC, 0xDC, 0xDC));
+        // No FgColor: block and glow defaults.
+        let d = settings(&[]);
+        let t = d.themes.iter().find(|t| t.id == ThemeId::TcPanels).unwrap();
+        assert_eq!(t.light.block, rgb(0x20, 0x20, 0x20));
+        assert_eq!(t.dark.glow, rgb(0xC8, 0xC8, 0xC8));
+    }
+
+    #[test]
+    fn luminance() {
+        assert_eq!(shift_luminance(rgb(0, 0, 0), 240), rgb(255, 255, 255));
+        assert_eq!(shift_luminance(rgb(255, 255, 255), -240), 0);
+        // Hue stays: a darker red is still red.
+        let c = shift_luminance(rgb(200, 50, 50), -20);
+        let (r, g, b) = channels(c);
+        assert!(r > g && g == b && r < 200, "{r} {g} {b}");
+    }
+
+    #[test]
+    fn tc_colors() {
+        assert_eq!(parse_tc_color("2105376"), Some(0x202020));
+        assert_eq!(parse_tc_color("$0000EA"), Some(0x0000EA));
+        assert_eq!(parse_tc_color("-1"), None);
+        assert_eq!(parse_tc_color("x"), None);
+        assert_eq!(parse_tc_color("16777216"), None);
+    }
+
+    #[test]
+    fn theme_ids() {
+        for id in [ThemeId::Default, ThemeId::TcPanels, ThemeId::Ini(1), ThemeId::Ini(8)] {
+            assert_eq!(ThemeId::parse(&id.key()), Some(id));
+        }
+        assert_eq!(ThemeId::parse("9"), None);
+        assert_eq!(ThemeId::parse("0"), None);
+    }
+
+    /// The sample ini shipped with the plugin is read without surprises.
+    #[test]
+    fn shipped_sample_ini() {
+        let text = include_str!("../NFOLister.sample.ini");
+        let mut map = Ini::new();
+        let mut sec = String::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.starts_with(';') || line.is_empty() {
+                continue;
+            }
+            if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+                sec = name.to_string();
+            } else if let Some((k, v)) = line.split_once('=') {
+                map.insert((sec.clone(), k.trim().to_string()), v.trim().to_string());
+            }
+        }
+        let s = Settings::from_lookup(|a, b| map.get(&(a.to_string(), b.to_string())).cloned(), |_, _| None);
+        let names: Vec<&str> = s.themes.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["Default", "TC Panels", "DOS", "CRT", "Retrowave"]);
+        assert_eq!(s.theme, ThemeId::Default);
+        assert_eq!(s.mode, ViewMode::Rendered);
+        assert_eq!(s.ui_theme, UiTheme::Tc);
+        assert_eq!(s.status_light, StatusPalette::LIGHT);
+        assert_eq!(s.status_dark, StatusPalette::DARK);
+        assert_eq!(s.themes[2].light, ViewPalette::LIGHT);
+        assert_eq!(s.themes[2].dark, ViewPalette::DARK);
     }
 
     #[test]

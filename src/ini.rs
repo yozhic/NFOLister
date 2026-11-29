@@ -1,5 +1,4 @@
-//! Windows side of the settings: find wincmd.ini, lsplugin.ini and
-//! NFOLister.ini, read and write keys.
+//! Windows side of the settings: find wincmd.ini and NFOLister.ini, read and write keys.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -16,13 +15,14 @@ use windows_sys::Win32::System::LibraryLoader::{
 };
 use windows_sys::Win32::System::WindowsProgramming::{GetPrivateProfileStringW, WritePrivateProfileStringW};
 
-use crate::config::{SECTION, Settings};
+use crate::config::Settings;
 use crate::paths;
 use crate::wide::{from_wide, wide, wide_path};
 
 pub const PLUGIN_INI_NAME: &str = "NFOLister.ini";
 
-/// DefaultIniName from ListSetDefaultParams (normally lsplugin.ini).
+/// DefaultIniName from ListSetDefaultParams (normally lsplugin.ini); used only to
+/// find wincmd.ini when %COMMANDER_INI% is not set.
 static DEFAULT_INI: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 pub fn set_default_ini(path: Option<PathBuf>) {
@@ -124,26 +124,6 @@ pub fn wincmd_ini() -> Option<PathBuf> {
     None
 }
 
-/// lsplugin.ini: %APPDATA%\GHISLER\lsplugin.ini, then wincmd.ini
-/// [ListerPlugins] RedirectSection, then DefaultIniName from Total Commander.
-fn lsplugin_ini(wincmd: Option<&Path>) -> Option<PathBuf> {
-    if let Some(p) = env("APPDATA").map(|a| PathBuf::from(a).join("GHISLER").join("lsplugin.ini")) {
-        if file_exists(&p) {
-            return Some(p);
-        }
-    }
-    if let Some(w) = wincmd {
-        if let Some(v) = read_string(w, "ListerPlugins", "RedirectSection") {
-            if let Some(p) = paths::resolve_redirect(&expand_env(&v), w) {
-                if file_exists(&p) {
-                    return Some(p);
-                }
-            }
-        }
-    }
-    default_ini().filter(|p| file_exists(p))
-}
-
 pub fn read_string(file: &Path, section: &str, key: &str) -> Option<String> {
     let f = wide_path(file);
     let s = wide(section);
@@ -172,50 +152,42 @@ fn write_string(file: &Path, section: &str, key: &str, value: &str) -> bool {
 pub struct Store {
     pub read: Vec<PathBuf>,
     pub target: Option<PathBuf>,
-    /// All candidates in priority order, used if writing to `target` fails.
-    fallbacks: Vec<PathBuf>,
+    /// Used if writing to `target` fails.
+    fallback: Option<PathBuf>,
+    wincmd: Option<PathBuf>,
 }
 
 impl Store {
     pub fn locate() -> Store {
         let wincmd = wincmd_ini();
         let plugin = plugin_dir().map(|d| d.join(PLUGIN_INI_NAME));
-        let ls = lsplugin_ini(wincmd.as_deref());
         let side = wincmd.as_ref().and_then(|w| w.parent().map(|d| d.join(PLUGIN_INI_NAME)));
-        let (read, target) = paths::plan(plugin, ls.clone(), side.clone(), file_exists, file_writable);
-        let fallbacks = [ls, side].into_iter().flatten().collect();
-        Store { read, target, fallbacks }
+        let (read, target) = paths::plan(plugin, side.clone(), file_exists, file_writable);
+        Store { read, target, fallback: side, wincmd }
     }
 
-    pub fn get(&self, key: &str) -> Option<String> {
-        self.read.iter().find_map(|f| read_string(f, SECTION, key))
+    pub fn get(&self, section: &str, key: &str) -> Option<String> {
+        self.read.iter().find_map(|f| read_string(f, section, key))
     }
 
+    /// Settings from NFOLister.ini; the theme "TC Panels" from wincmd.ini.
     pub fn load(&self) -> Settings {
-        Settings::from_lookup(|k| self.get(k))
+        Settings::from_lookup(
+            |s, k| self.get(s, k),
+            |s, k| self.wincmd.as_ref().and_then(|w| read_string(w, s, k)),
+        )
     }
 
-    /// Write one key. On failure, try the next candidates and remember the one that worked.
-    pub fn set(&mut self, key: &str, value: &str) {
-        let mut tried: Vec<PathBuf> = Vec::new();
-        let candidates: Vec<PathBuf> = self.target.iter().chain(self.fallbacks.iter()).cloned().collect();
+    /// Write one key. On failure, try the fallback and remember the one that worked.
+    pub fn set(&mut self, section: &str, key: &str, value: &str) {
+        let candidates: Vec<PathBuf> = self.target.iter().chain(self.fallback.iter()).cloned().collect();
         for f in candidates {
-            if tried.contains(&f) {
-                continue;
-            }
-            if write_string(&f, SECTION, key, value) {
-                if self.target.as_ref() != Some(&f) {
-                    self.target = Some(f.clone());
-                }
-                if !self.read.contains(&f) {
-                    self.read.insert(0, f);
-                } else if self.read.first() != Some(&f) {
-                    self.read.retain(|x| x != &f);
-                    self.read.insert(0, f);
-                }
+            if write_string(&f, section, key, value) {
+                self.target = Some(f.clone());
+                self.read.retain(|x| x != &f);
+                self.read.insert(0, f);
                 return;
             }
-            tried.push(f);
         }
     }
 }

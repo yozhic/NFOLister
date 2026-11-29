@@ -19,7 +19,8 @@ use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::{
-    CHARSETS, Color, KEY_CHARSET, KEY_MODE, KEY_ZOOM, Palette, Settings, ThemeChoice, ViewMode, ZOOM_DEFAULT, ZOOM_FINE, ZOOM_MAX,
+    CHARSETS, Color, KEY_CHARSET, KEY_CURRENT_THEME, KEY_MODE, KEY_ZOOM, SEC_MAIN, SEC_THEMES, Settings, StatusPalette,
+    ThemeId, UiTheme, ViewMode, ViewPalette, ZOOM_DEFAULT, ZOOM_FINE, ZOOM_MAX,
     ZOOM_MIN, clamp_zoom, mix, zoom_step_down, zoom_step_up,
 };
 use crate::keyhook;
@@ -45,6 +46,7 @@ static LIVE_WINDOWS: AtomicUsize = AtomicUsize::new(0);
 enum StatusItem {
     Rendered,
     Classic,
+    Theme,
     Zoom,
     Charset,
 }
@@ -73,6 +75,7 @@ enum ZoomPart {
 enum Deferred {
     None,
     CharsetMenu(i32, i32),
+    ThemeMenu(i32, i32),
     /// Screen rectangle of the zoom item.
     ZoomPopup(RECT),
     /// Screen point, link under the mouse.
@@ -116,7 +119,10 @@ struct Viewer {
     mode: ViewMode,
     charset: usize,
     dark: bool,
-    pal: Palette,
+    /// Colours of the text area (current colour theme, light or dark).
+    pal: ViewPalette,
+    /// Colours of the status bar and the zoom slider.
+    spal: StatusPalette,
 
     file: PathBuf,
     nfo: NfoData,
@@ -443,7 +449,8 @@ pub fn create(parent: HWND, path: &Path, show_flags: i32) -> Option<HWND> {
         mode: settings.mode,
         charset: settings.charset,
         dark,
-        pal: settings.palette(dark),
+        pal: settings.view_palette(dark),
+        spal: settings.status_palette(dark),
         settings,
         file: path.to_path_buf(),
         nfo,
@@ -506,7 +513,7 @@ pub fn load_next(hwnd: HWND, path: &Path, show_flags: i32) -> bool {
     }
     v.nfo = nfo;
     v.file = path.to_path_buf();
-    if v.settings.theme == ThemeChoice::Tc {
+    if v.settings.ui_theme == UiTheme::Tc {
         v.set_dark(resolve_dark(&v.settings, show_flags));
     }
     v.after_load();
@@ -589,7 +596,7 @@ pub fn command(hwnd: HWND, cmd: i32, param: i32) -> bool {
         }
         LC_NEWPARAMS => {
             // Live theme switch in Total Commander.
-            if v.settings.theme == ThemeChoice::Tc {
+            if v.settings.ui_theme == UiTheme::Tc {
                 v.set_dark(param & LCP_DARKMODE != 0);
             }
         }
@@ -600,10 +607,10 @@ pub fn command(hwnd: HWND, cmd: i32, param: i32) -> bool {
 
 /// Dark or light for this window. "As in TC" uses the lcp_darkmode flag (TC 10+).
 fn resolve_dark(settings: &Settings, show_flags: i32) -> bool {
-    match settings.theme {
-        ThemeChoice::Light => false,
-        ThemeChoice::Dark => true,
-        ThemeChoice::Tc => show_flags & LCP_DARKMODE != 0,
+    match settings.ui_theme {
+        UiTheme::Light => false,
+        UiTheme::Dark => true,
+        UiTheme::Tc => show_flags & LCP_DARKMODE != 0,
     }
 }
 
@@ -642,7 +649,7 @@ impl Viewer {
         // Keep the first visible line.
         let row = self.top / self.cell().1.max(1);
         self.zoom = zoom;
-        self.store.set(KEY_ZOOM, &zoom.to_string());
+        self.store.set(SEC_MAIN, KEY_ZOOM, &zoom.to_string());
         self.make_fonts();
         self.top = row * self.cell().1;
         self.layout();
@@ -761,7 +768,8 @@ impl Viewer {
             return;
         }
         self.dark = dark;
-        self.pal = self.settings.palette(dark);
+        self.pal = self.settings.view_palette(dark);
+        self.spal = self.settings.status_palette(dark);
         self.apply_scrollbar_theme();
         self.invalidate();
     }
@@ -983,7 +991,7 @@ impl Viewer {
         let (_, ch_old) = self.cell();
         let row = (self.top / ch_old.max(1)) as i32;
         self.mode = mode;
-        self.store.set(KEY_MODE, mode.key());
+        self.store.set(SEC_MAIN, KEY_MODE, mode.key());
         let (_, ch_new) = self.cell();
         self.top = row * ch_new;
         self.layout();
@@ -995,8 +1003,18 @@ impl Viewer {
             return;
         }
         self.charset = index;
-        self.store.set(KEY_CHARSET, CHARSETS[index].0);
+        self.store.set(SEC_MAIN, KEY_CHARSET, CHARSETS[index].0);
         self.reload();
+    }
+
+    fn set_theme(&mut self, id: ThemeId) {
+        if !self.settings.themes.iter().any(|t| t.id == id) {
+            return;
+        }
+        self.settings.theme = id;
+        self.store.set(SEC_THEMES, KEY_CURRENT_THEME, &id.key());
+        self.pal = self.settings.view_palette(self.dark);
+        self.invalidate();
     }
 
     // -----------------------------------------------------------------------
@@ -1337,20 +1355,20 @@ impl Viewer {
 
     fn paint_status(&mut self, dc: HDC) {
         let sr = self.status_rect();
-        let p = self.pal;
+        let p = self.spal;
         let pad = scale(8, self.dpi);
         let gap = scale(2, self.dpi);
         unsafe {
-            fill(dc, &sr, p.status_back);
-            fill(dc, &rect(sr.left, sr.top, sr.right, sr.top + 1), p.status_border);
+            fill(dc, &sr, p.back);
+            fill(dc, &rect(sr.left, sr.top, sr.right, sr.top + 1), p.border);
 
             // Corner between the two scroll bars.
             if IsWindowVisible(self.vbar) != 0 && IsWindowVisible(self.hbar) != 0 {
-                fill(dc, &rect(self.view.right, self.view.bottom, sr.right, sr.top), p.status_back);
+                fill(dc, &rect(self.view.right, self.view.bottom, sr.right, sr.top), p.back);
             }
 
             let old = SelectObject(dc, self.fonts.status);
-            SetTextColor(dc, p.status_text);
+            SetTextColor(dc, p.text);
             self.status_items.clear();
 
             let top = sr.top + 1 + gap;
@@ -1359,11 +1377,11 @@ impl Viewer {
             let mut items: Vec<(RECT, StatusItem)> = Vec::new();
             let mut item_box = |dc: HDC, r: RECT, item: StatusItem, label: &str, active: bool, align: u32| {
                 if active {
-                    fill(dc, &r, p.status_active_back);
+                    fill(dc, &r, p.active_back);
                 } else if hover == Some(item) {
-                    fill(dc, &r, mix(p.status_back, p.status_active_back, 140));
+                    fill(dc, &r, mix(p.back, p.active_back, 140));
                 }
-                SetTextColor(dc, if active { p.status_active_text } else { p.status_text });
+                SetTextColor(dc, if active { p.active_text } else { p.text });
                 draw_text(dc, label, &r, align | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                 items.push((r, item));
             };
@@ -1378,6 +1396,15 @@ impl Viewer {
                 item_box(dc, rect(x, top, x + w, bottom), item, label, active, DT_CENTER);
                 x += w + gap;
             }
+
+            // Separator, then the colour theme menu button.
+            x += pad / 2;
+            fill(dc, &rect(x, top + gap * 2, x + 1, bottom - gap * 2), p.border);
+            x += pad / 2 + gap;
+            let tl = format!("Theme: {}  \u{25BE}", self.settings.current_theme().name);
+            let tw = text_width(dc, &tl) + pad * 2;
+            item_box(dc, rect(x, top, x + tw, bottom), StatusItem::Theme, &tl, false, DT_CENTER);
+            x += tw + gap;
 
             // Right: zoom, then charset.
             let label = format!("{}  \u{25BE}", self.charset_label());
@@ -1394,7 +1421,7 @@ impl Viewer {
             let zr = left - pad;
             let popup_open = !self.zoom_popup.is_null();
             if zr - zw > x + pad {
-                fill(dc, &rect(sep, top + gap * 2, sep + 1, bottom - gap * 2), p.status_border);
+                fill(dc, &rect(sep, top + gap * 2, sep + 1, bottom - gap * 2), p.border);
                 item_box(dc, rect(zr - zw, top, zr, bottom), StatusItem::Zoom, &zl, popup_open, DT_CENTER);
             }
             self.status_items = items;
@@ -1509,6 +1536,12 @@ impl Viewer {
             match item {
                 StatusItem::Rendered => self.set_mode(ViewMode::Rendered),
                 StatusItem::Classic => self.set_mode(ViewMode::Classic),
+                StatusItem::Theme => {
+                    let r = self.status_items.iter().find(|(_, i)| *i == item).map(|(r, _)| *r).unwrap();
+                    let mut pt = POINT { x: r.left, y: r.top };
+                    unsafe { ClientToScreen(self.hwnd, &mut pt) };
+                    return Deferred::ThemeMenu(pt.x, pt.y);
+                }
                 StatusItem::Charset => {
                     let r = self.status_items.iter().find(|(_, i)| *i == item).map(|(r, _)| *r).unwrap();
                     let mut pt = POINT { x: r.right, y: r.top };
@@ -1768,6 +1801,55 @@ fn show_context_menu(hwnd: HWND, x: i32, y: i32, link: Option<String>) {
 // The plugin does not change the process-wide menu mode itself.
 
 /// `x`, `y`: screen point at the right top corner of the status bar item.
+/// Colour theme menu: Default, TC Panels, separator, [ThemeN] themes.
+/// `x`, `y`: screen point at the left top corner of the status bar item.
+fn show_theme_menu(hwnd: HWND, x: i32, y: i32) {
+    const FIRST_ID: usize = 100;
+    let (items, current) = match viewer_of(hwnd) {
+        Some(v) => (
+            v.settings.themes.iter().map(|t| (t.id, t.name.clone())).collect::<Vec<_>>(),
+            v.settings.theme,
+        ),
+        None => return,
+    };
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
+        let mut separated = false;
+        for (i, (id, name)) in items.iter().enumerate() {
+            if matches!(id, ThemeId::Ini(_)) && !separated && i > 0 {
+                AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+                separated = true;
+            }
+            // '&' would become a keyboard accelerator in a menu.
+            let text = wide(&name.replace('&', "&&"));
+            AppendMenuW(menu, MF_STRING, FIRST_ID + i, text.as_ptr());
+            if *id == current {
+                let cmd = (FIRST_ID + i) as u32;
+                CheckMenuRadioItem(menu, cmd, cmd, cmd, MF_BYCOMMAND);
+            }
+        }
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_NONOTIFY,
+            x,
+            y,
+            0,
+            hwnd,
+            std::ptr::null(),
+        );
+        DestroyMenu(menu);
+        let idx = (cmd as usize).wrapping_sub(FIRST_ID);
+        if cmd > 0 && idx < items.len() {
+            if let Some(v) = viewer_of(hwnd) {
+                v.set_theme(items[idx].0);
+            }
+        }
+    }
+}
+
 fn show_charset_menu(hwnd: HWND, x: i32, y: i32) {
     let current = match viewer_of(hwnd) {
         Some(v) => v.charset,
@@ -1895,37 +1977,37 @@ fn zoom_to_x(l: &ZoomLayout, zoom: i32) -> i32 {
 }
 
 fn paint_zoom_popup(popup: HWND, v: &Viewer, dc: HDC) {
-    let p = &v.pal;
+    let p = &v.spal;
     let l = zoom_layout(popup);
     let mut c = rect(0, 0, 0, 0);
     unsafe {
         GetClientRect(popup, &mut c);
-        fill(dc, &c, p.status_back);
+        fill(dc, &c, p.back);
         // 1 px border.
-        fill(dc, &rect(0, 0, c.right, 1), p.status_border);
-        fill(dc, &rect(0, c.bottom - 1, c.right, c.bottom), p.status_border);
-        fill(dc, &rect(0, 0, 1, c.bottom), p.status_border);
-        fill(dc, &rect(c.right - 1, 0, c.right, c.bottom), p.status_border);
+        fill(dc, &rect(0, 0, c.right, 1), p.border);
+        fill(dc, &rect(0, c.bottom - 1, c.right, c.bottom), p.border);
+        fill(dc, &rect(0, 0, 1, c.bottom), p.border);
+        fill(dc, &rect(c.right - 1, 0, c.right, c.bottom), p.border);
 
         SetBkMode(dc, TRANSPARENT as _);
         let old = SelectObject(dc, v.fonts.status);
         for (part, r, label) in [(ZoomPart::Minus, l.minus, "\u{2212}"), (ZoomPart::Plus, l.plus, "+")] {
             let inner = rect(r.left + 2, r.top + 2, r.right - 2, r.bottom - 2);
             if v.zoom_hover == Some(part) {
-                fill(dc, &inner, mix(p.status_back, p.status_active_back, 140));
+                fill(dc, &inner, mix(p.back, p.active_back, 140));
             }
-            SetTextColor(dc, p.status_text);
+            SetTextColor(dc, p.text);
             draw_text(dc, label, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
         SelectObject(dc, old);
 
         // Track (no scale) and the thumb.
         let cy = (l.track.top + l.track.bottom) / 2;
-        fill(dc, &rect(l.track.left, cy - 1, l.track.right, cy + 1), p.status_border);
+        fill(dc, &rect(l.track.left, cy - 1, l.track.right, cy + 1), p.border);
         let x = zoom_to_x(&l, v.zoom);
         let th = (c.bottom / 2).max(6);
         let tw2 = (th / 3).max(3);
-        fill(dc, &rect(x - tw2, cy - th / 2, x + tw2 + 1, cy + th / 2), p.status_active_back);
+        fill(dc, &rect(x - tw2, cy - th / 2, x + tw2 + 1, cy + th / 2), p.active_back);
     }
 }
 
@@ -2031,6 +2113,7 @@ fn run_deferred(hwnd: HWND, d: Deferred) {
     match d {
         Deferred::None => {}
         Deferred::CharsetMenu(x, y) => show_charset_menu(hwnd, x, y),
+        Deferred::ThemeMenu(x, y) => show_theme_menu(hwnd, x, y),
         Deferred::ZoomPopup(r) => open_zoom_popup(hwnd, r),
         Deferred::ContextMenu(x, y, link) => show_context_menu(hwnd, x, y, link),
         Deferred::OpenUrl(url) => {
