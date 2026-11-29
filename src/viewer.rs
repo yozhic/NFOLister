@@ -1930,13 +1930,13 @@ fn paint_zoom_popup(popup: HWND, v: &Viewer, dc: HDC) {
 }
 
 unsafe extern "system" fn zoom_wnd_proc(popup: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    match catch_unwind(AssertUnwindSafe(|| zoom_handle(popup, msg, lparam))) {
+    match catch_unwind(AssertUnwindSafe(|| zoom_handle(popup, msg, wparam, lparam))) {
         Ok(Some(r)) => r,
         _ => unsafe { DefWindowProcW(popup, msg, wparam, lparam) },
     }
 }
 
-fn zoom_handle(popup: HWND, msg: u32, lparam: LPARAM) -> Option<LRESULT> {
+fn zoom_handle(popup: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
     match msg {
         WM_MOUSEACTIVATE => Some(MA_NOACTIVATE as LRESULT),
         WM_ERASEBKGND => Some(1),
@@ -1987,6 +1987,14 @@ fn zoom_handle(popup: HWND, msg: u32, lparam: LPARAM) -> Option<LRESULT> {
             if let Some(v) = popup_viewer(popup) {
                 v.zoom_drag = false;
             }
+            Some(0)
+        }
+        WM_MOUSEWHEEL => {
+            // Windows 10/11 sends the wheel to the window under the mouse
+            // ("scroll inactive windows"), here the slider itself: 5 % per notch.
+            let delta = ((wparam >> 16) & 0xFFFF) as u16 as i16 as i32;
+            popup_viewer(popup)?.on_zoom_wheel(delta);
+            unsafe { InvalidateRect(popup, std::ptr::null(), 0) };
             Some(0)
         }
         WM_CAPTURECHANGED => {

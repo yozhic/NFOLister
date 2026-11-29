@@ -9,8 +9,7 @@ use std::fs;
 use std::path::PathBuf;
 
 const COMMENTS: &str = "Based on iNFekt NFO Viewer.";
-const FILE_DESCRIPTION: &str =
-    "Lister plugin for Total Commander, for viewing ASCII art files. Updates: github.com/yozhic/NFOLister.";
+const FILE_DESCRIPTION: &str = "A Lister plugin for Total Commander to view ASCII art files. Home: github.com/yozhic/NFOLister.";
 const LEGAL_COPYRIGHT: &str = "GNU GPL 2.0";
 const COMPANY_NAME: &str = "Claude Opus 5.5 noreply@anthropic.com";
 const INTERNAL_NAME: &str = "ASCII Art Viewer";
@@ -64,7 +63,7 @@ BEGIN
       VALUE "LegalCopyright", {copyright}
       VALUE "OriginalFilename", {original}
       VALUE "ProductName", {product}
-      VALUE "ProductVersion", "{major}.{minor}.{patch}"
+      VALUE "ProductVersion", "{major}.{minor}.{patch}.0"
     END
   END
   BLOCK "VarFileInfo"
