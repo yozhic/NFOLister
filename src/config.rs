@@ -865,7 +865,7 @@ mod tests {
         }
         let s = Settings::from_lookup(|a, b| map.get(&(a.to_string(), b.to_string())).cloned(), |_, _| None);
         let names: Vec<&str> = s.themes.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names, ["Default", "TC Panels", "DOS", "CRT", "Retrowave"]);
+        assert_eq!(names, ["Default", "TC Panels", "DOS", "CRT", "Cyberdisco"]);
         assert_eq!(s.theme, ThemeId::Default);
         assert_eq!(s.mode, ViewMode::Rendered);
         assert_eq!(s.ui_theme, UiTheme::Tc);

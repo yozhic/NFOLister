@@ -4,6 +4,8 @@
 pub mod config;
 pub mod glow;
 pub mod paths;
+pub mod pdf;
+pub mod png;
 pub mod textops;
 
 #[cfg(windows)]
@@ -46,6 +48,23 @@ mod engine_patch_tests {
         // The requested charset survives the next load.
         forced.load_from_file(&p).unwrap();
         assert_eq!(forced.get_charset(), NfoCharset::Windows1252);
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn html_export_works() {
+        use infekt_core::nfo_html_exporter::{NfoHtmlColor, NfoHtmlExporter, NfoHtmlSettings};
+        let p = temp_file("b.nfo", b"\xDB\xDB Group http://example.com\r\n");
+        let mut nfo = NfoData::new();
+        nfo.load_from_file(&p).unwrap();
+        let settings = NfoHtmlSettings { color_back: NfoHtmlColor::rgb(0x12, 0x34, 0x56), ..Default::default() };
+        let exporter = NfoHtmlExporter::new(&nfo, settings);
+        let html = exporter.export_html();
+        assert!(html.contains("123456"), "{html}");
+        assert!(html.contains("Group"));
+        assert!(html.contains("http://example.com"));
+        let canvas = exporter.export_canvas_html();
+        assert!(canvas.contains("<canvas") || canvas.contains("canvas"), "{canvas}");
         let _ = std::fs::remove_file(p);
     }
 }

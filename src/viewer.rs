@@ -30,6 +30,9 @@ use crate::plugin::*;
 use crate::textops::{self, Hit, Pos, SearchOptions};
 use crate::wide::wide;
 
+#[path = "export.rs"]
+mod export;
+
 const CLASS_NAME: &str = "NFOListerWindow";
 const MK_SHIFT_FLAG: u32 = 0x0004;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
@@ -40,6 +43,12 @@ const CMD_COPY: usize = 1;
 const CMD_SELECT_ALL_TEXT: usize = 2;
 const CMD_SELECT_ALL: usize = 3;
 const CMD_COPY_LINK: usize = 4;
+const CMD_EXPORT_PNG: usize = 10;
+const CMD_EXPORT_PNG_TRANSPARENT: usize = 11;
+const CMD_EXPORT_HTML: usize = 12;
+const CMD_EXPORT_HTML_CANVAS: usize = 13;
+const CMD_EXPORT_PDF: usize = 14;
+const CMD_EXPORT_PDF_DIN: usize = 15;
 static LIVE_WINDOWS: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,6 +153,10 @@ struct Viewer {
     zoom_rest: i32,
     /// Zoom in percent.
     zoom: i32,
+    /// Font smoothing of the text area: ClearType on screen, greyscale for export.
+    font_quality: u8,
+    /// Values as in NFOLister.ini: Mode, Charset, Zoom, theme (see save_settings).
+    saved: (ViewMode, usize, i32, ThemeId),
     /// Double click + drag: the first word (start, end); the selection grows by words.
     word_drag: Option<(Pos, Pos)>,
     sel_mode: SelMode,
@@ -188,7 +201,7 @@ fn fill(dc: HDC, r: &RECT, color: u32) {
     }
 }
 
-fn make_font(face: &str, height: i32, underline: bool) -> HFONT {
+fn make_font(face: &str, height: i32, underline: bool, quality: u8) -> HFONT {
     let mut lf: LOGFONTW = unsafe { std::mem::zeroed() };
     lf.lfHeight = height;
     lf.lfWeight = FW_NORMAL as i32;
@@ -196,7 +209,7 @@ fn make_font(face: &str, height: i32, underline: bool) -> HFONT {
     lf.lfCharSet = DEFAULT_CHARSET as _;
     lf.lfOutPrecision = OUT_DEFAULT_PRECIS as _;
     lf.lfClipPrecision = CLIP_DEFAULT_PRECIS as _;
-    lf.lfQuality = CLEARTYPE_QUALITY as _;
+    lf.lfQuality = quality;
     lf.lfPitchAndFamily = (FIXED_PITCH as u32 | FF_MODERN as u32) as u8;
     for (i, c) in face.encode_utf16().take(31).enumerate() {
         lf.lfFaceName[i] = c;
@@ -439,6 +452,7 @@ pub fn create(parent: HWND, path: &Path, show_flags: i32) -> Option<HWND> {
 
     let dpi = screen_dpi();
     let zoom = settings.zoom;
+    let (settings_mode, settings_charset, settings_theme) = (settings.mode, settings.charset, settings.theme);
     let dark = resolve_dark(&settings, show_flags);
     let mut v = Box::new(Viewer {
         hwnd,
@@ -475,6 +489,8 @@ pub fn create(parent: HWND, path: &Path, show_flags: i32) -> Option<HWND> {
         wheel_rest: 0,
         zoom_rest: 0,
         zoom,
+        font_quality: CLEARTYPE_QUALITY as u8,
+        saved: (settings_mode, settings_charset, zoom, settings_theme),
         word_drag: None,
         sel_mode: SelMode::Stream,
         last_dblclk: None,
@@ -625,13 +641,13 @@ impl Viewer {
         let cdpi = self.content_dpi();
         let pt = |size: i32, dpi: i32| -((size * dpi + 36) / 72);
         let ul = s.link_underline;
-        self.fonts.classic = make_font(&s.classic_font.face, pt(s.classic_font.size, cdpi), false);
-        self.fonts.classic_link = make_font(&s.classic_font.face, pt(s.classic_font.size, cdpi), ul);
+        self.fonts.classic = make_font(&s.classic_font.face, pt(s.classic_font.size, cdpi), false, self.font_quality);
+        self.fonts.classic_link = make_font(&s.classic_font.face, pt(s.classic_font.size, cdpi), ul, self.font_quality);
         self.rendered_cell = (scale(s.block_width, cdpi).max(1), scale(s.block_height, cdpi).max(1));
         let rh = if s.rendered_font.size > 0 { pt(s.rendered_font.size, cdpi) } else { self.rendered_cell.1 };
-        self.fonts.rendered = make_font(&s.rendered_font.face, rh, false);
-        self.fonts.rendered_link = make_font(&s.rendered_font.face, rh, ul);
-        self.fonts.status = make_font(&s.status_font.face, pt(s.status_font.size, self.dpi), false);
+        self.fonts.rendered = make_font(&s.rendered_font.face, rh, false, self.font_quality);
+        self.fonts.rendered_link = make_font(&s.rendered_font.face, rh, ul, self.font_quality);
+        self.fonts.status = make_font(&s.status_font.face, pt(s.status_font.size, self.dpi), false, CLEARTYPE_QUALITY as u8);
         self.classic_cell = text_metrics(self.fonts.classic);
         self.status_h = text_metrics(self.fonts.status).1 + scale(8, self.dpi);
     }
@@ -649,7 +665,6 @@ impl Viewer {
         // Keep the first visible line.
         let row = self.top / self.cell().1.max(1);
         self.zoom = zoom;
-        self.store.set(SEC_MAIN, KEY_ZOOM, &zoom.to_string());
         self.make_fonts();
         self.top = row * self.cell().1;
         self.layout();
@@ -991,7 +1006,6 @@ impl Viewer {
         let (_, ch_old) = self.cell();
         let row = (self.top / ch_old.max(1)) as i32;
         self.mode = mode;
-        self.store.set(SEC_MAIN, KEY_MODE, mode.key());
         let (_, ch_new) = self.cell();
         self.top = row * ch_new;
         self.layout();
@@ -1003,8 +1017,26 @@ impl Viewer {
             return;
         }
         self.charset = index;
-        self.store.set(SEC_MAIN, KEY_CHARSET, CHARSETS[index].0);
         self.reload();
+    }
+
+    /// Write Mode, Charset, Zoom and the colour theme to NFOLister.ini — once,
+    /// when the plugin window closes (WM_DESTROY), and only values that changed.
+    fn save_settings(&mut self) {
+        let (mode, charset, zoom, theme) = self.saved;
+        if self.mode != mode {
+            self.store.set(SEC_MAIN, KEY_MODE, self.mode.key());
+        }
+        if self.charset != charset {
+            self.store.set(SEC_MAIN, KEY_CHARSET, CHARSETS[self.charset].0);
+        }
+        if self.zoom != zoom {
+            self.store.set(SEC_MAIN, KEY_ZOOM, &self.zoom.to_string());
+        }
+        if self.settings.theme != theme {
+            self.store.set(SEC_THEMES, KEY_CURRENT_THEME, &self.settings.theme.key());
+        }
+        self.saved = (self.mode, self.charset, self.zoom, self.settings.theme);
     }
 
     fn set_theme(&mut self, id: ThemeId) {
@@ -1012,7 +1044,6 @@ impl Viewer {
             return;
         }
         self.settings.theme = id;
-        self.store.set(SEC_THEMES, KEY_CURRENT_THEME, &id.key());
         self.pal = self.settings.view_palette(self.dark);
         self.invalidate();
     }
@@ -1264,14 +1295,21 @@ impl Viewer {
     /// Glow under the blocks: block mask of the visible area (plus the radius
     /// on each side), blurred and alpha-blended in the glow colour.
     fn paint_glow(&self, dc: HDC) {
-        let Some(grid) = self.nfo.get_renderer_grid() else { return };
+        if let Some((mask, pad)) = self.glow_mask() {
+            self.blend_mask(dc, &mask, pad, self.pal.glow, self.pal.glow_alpha as u32);
+        }
+    }
+
+    /// Blurred block mask of the view area, with `pad` pixels around it.
+    fn glow_mask(&self) -> Option<(Mask, usize)> {
+        let grid = self.nfo.get_renderer_grid()?;
         if !grid.has_blocks {
-            return;
+            return None;
         }
         let r = scale(self.settings.glow_radius, self.content_dpi());
         let (vw, vh) = (self.view_w(), self.view_h());
         if r <= 0 || vw <= 0 || vh <= 0 {
-            return;
+            return None;
         }
         let (cw, ch) = self.cell();
         let (mw, mh) = ((vw + 2 * r) as usize, (vh + 2 * r) as usize);
@@ -1296,7 +1334,7 @@ impl Viewer {
             }
         }
         mask.blur(r as usize);
-        self.blend_mask(dc, &mask, r as usize, self.pal.glow, self.pal.glow_alpha as u32);
+        Some((mask, r as usize))
     }
 
     /// Alpha-blend the part of `mask` that covers the window (offset `pad`) in `color`,
@@ -1771,6 +1809,23 @@ fn show_context_menu(hwnd: HWND, x: i32, y: i32, link: Option<String>) {
             AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
             AppendMenuW(menu, MF_STRING, CMD_COPY_LINK, copy_link.as_ptr());
         }
+        // Export submenu.
+        let export = CreatePopupMenu();
+        let labels = [
+            (CMD_EXPORT_PNG, "As PNG...", true),
+            (CMD_EXPORT_PNG_TRANSPARENT, "As PNG (transparent)...", true),
+            (CMD_EXPORT_HTML, "As HTML...", true),
+            (CMD_EXPORT_HTML_CANVAS, "As HTML (Canvas)...", true),
+            (CMD_EXPORT_PDF, "As PDF...", true),
+            (CMD_EXPORT_PDF_DIN, "As PDF (DIN size)...", true),
+        ];
+        let texts: Vec<Vec<u16>> = labels.iter().map(|(_, l, _)| wide(l)).collect();
+        for ((id, _, enabled), text) in labels.iter().zip(&texts) {
+            AppendMenuW(export, MF_STRING | if *enabled { 0 } else { MF_GRAYED }, *id, text.as_ptr());
+        }
+        let export_label = wide("Export");
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        AppendMenuW(menu, MF_POPUP, export as usize, export_label.as_ptr());
         let cmd = TrackPopupMenu(
             menu,
             TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON | TPM_NONOTIFY,
@@ -1791,8 +1846,101 @@ fn show_context_menu(hwnd: HWND, x: i32, y: i32, link: Option<String>) {
                     v.copy_text(url);
                 }
             }
+            CMD_EXPORT_PNG => export::export_png(hwnd, false),
+            CMD_EXPORT_PNG_TRANSPARENT => export::export_png(hwnd, true),
+            CMD_EXPORT_PDF => export::export_pdf(hwnd, false),
+            CMD_EXPORT_PDF_DIN => export::export_pdf(hwnd, true),
+            CMD_EXPORT_HTML => export_html(hwnd, false),
+            CMD_EXPORT_HTML_CANVAS => export_html(hwnd, true),
             _ => {}
         }
+    }
+}
+
+// Export (infekt-core: nfo_html_exporter)
+
+/// Save dialog. Returns the chosen path.
+fn save_file_dialog(hwnd: HWND, filter: &str, def_ext: &str, file_name: &str, dir: Option<&Path>) -> Option<PathBuf> {
+    use windows_sys::Win32::UI::Controls::Dialogs::*;
+    // Filter: "Name\0*.ext\0\0".
+    let filter: Vec<u16> = filter.encode_utf16().map(|c| if c == '|' as u16 { 0 } else { c }).chain([0, 0]).collect();
+    let mut buf = vec![0u16; 1024];
+    for (i, c) in file_name.encode_utf16().take(buf.len() - 1).enumerate() {
+        buf[i] = c;
+    }
+    let ext = wide(def_ext);
+    let dir_w = dir.map(|d| wide(&d.to_string_lossy()));
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.lpstrFile = buf.as_mut_ptr();
+    ofn.nMaxFile = buf.len() as u32;
+    ofn.lpstrDefExt = ext.as_ptr();
+    ofn.lpstrInitialDir = dir_w.as_ref().map(|d| d.as_ptr()).unwrap_or(std::ptr::null());
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY;
+    if unsafe { GetSaveFileNameW(&mut ofn) } == 0 {
+        return None;
+    }
+    Some(PathBuf::from(crate::wide::from_wide(&buf)))
+}
+
+fn message_box(hwnd: HWND, text: &str, error: bool) {
+    let t = wide(text);
+    let caption = wide("NFOLister");
+    let icon = if error { MB_ICONEXCLAMATION } else { MB_ICONINFORMATION };
+    unsafe { MessageBoxW(hwnd, t.as_ptr(), caption.as_ptr(), MB_OK | icon) };
+}
+
+fn html_color(c: Color) -> infekt_core::nfo_html_exporter::NfoHtmlColor {
+    infekt_core::nfo_html_exporter::NfoHtmlColor::rgb(c as u8, (c >> 8) as u8, (c >> 16) as u8)
+}
+
+/// HTML export with the colours of the current theme. `canvas`: the canvas
+/// variant (blocks drawn by JavaScript, like the rendered mode).
+fn export_html(hwnd: HWND, canvas: bool) {
+    use infekt_core::nfo_html_exporter::{NfoHtmlExporter, NfoHtmlSettings};
+    let (file_name, dir) = match viewer_of(hwnd) {
+        Some(v) if v.error.is_none() => {
+            let stem = v.file.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "nfo".into());
+            (format!("{stem}.html"), v.file.parent().map(Path::to_path_buf))
+        }
+        _ => return,
+    };
+    // The dialog runs a message loop: no borrow of the viewer while it is open.
+    let Some(path) = save_file_dialog(hwnd, "HTML File|*.html;*.htm|", "html", &file_name, dir.as_deref()) else {
+        return;
+    };
+    let html = {
+        let Some(v) = viewer_of(hwnd) else { return };
+        let s = &v.settings;
+        let p = &v.pal;
+        let settings = NfoHtmlSettings {
+            block_width: s.block_width as usize,
+            block_height: s.block_height as usize,
+            font_size: s.block_height as usize,
+            font_face: s.rendered_font.face.clone(),
+            title: v.file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+            color_back: html_color(p.back),
+            color_text: html_color(p.text),
+            color_art: html_color(p.block),
+            font_bold: false,
+            shadow_enable: s.glow && p.glow_alpha > 0,
+            shadow_radius: s.glow_radius as usize,
+            shadow_color: html_color(p.glow),
+            hyperlinks_highlight: true,
+            hyperlinks_color: html_color(p.link),
+            hyperlinks_underline: s.link_underline,
+        };
+        let exporter = NfoHtmlExporter::new(&v.nfo, settings);
+        if canvas { exporter.export_canvas_html() } else { exporter.export_html() }
+    };
+    if html.is_empty() {
+        message_box(hwnd, "Nothing to export.", true);
+        return;
+    }
+    if let Err(e) = std::fs::write(&path, html.as_bytes()) {
+        message_box(hwnd, &format!("Unable to write the file:\n{}\n\n{e}", path.display()), true);
     }
 }
 
@@ -2136,7 +2284,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
 fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
     match msg {
         WM_ERASEBKGND => Some(1),
-        WM_GETDLGCODE => Some((DLGC_WANTARROWS | DLGC_WANTCHARS) as LRESULT),
+        // Arrows only: character keys (N, P, …) stay with Lister. With
+        // DLGC_WANTCHARS Lister in F3 left N / P to the plugin.
+        WM_GETDLGCODE => Some(DLGC_WANTARROWS as LRESULT),
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = unsafe { std::mem::zeroed() };
             let dc = unsafe { BeginPaint(hwnd, &mut ps) };
@@ -2198,7 +2348,13 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
             Some(0)
         }
         WM_DESTROY => {
-            let popup = viewer_of(hwnd).map(|v| v.zoom_popup).unwrap_or(std::ptr::null_mut());
+            let popup = match viewer_of(hwnd) {
+                Some(v) => {
+                    v.save_settings();
+                    v.zoom_popup
+                }
+                None => std::ptr::null_mut(),
+            };
             if !popup.is_null() {
                 unsafe { DestroyWindow(popup) };
             }
