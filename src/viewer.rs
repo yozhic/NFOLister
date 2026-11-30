@@ -387,6 +387,7 @@ fn release_class() {
 pub fn create(parent: HWND, path: &Path, show_flags: i32) -> Option<HWND> {
     let store = Store::locate();
     let settings = store.load();
+    crate::log::set_enabled(settings.debug_log);
 
     let mut nfo = NfoData::new();
     nfo.set_charset(CHARSETS[settings.charset].2);
@@ -553,6 +554,30 @@ pub fn hook_key(vk: u16) -> bool {
     let Some(v) = viewer_of(focus) else { return false };
     let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
     let alt = unsafe { GetKeyState(VK_MENU as i32) } < 0;
+    let shift = unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
+    dlog!("key vk={vk:#04x} ctrl={ctrl} alt={alt} shift={shift} focus={focus:?}");
+    if !ctrl && !alt && !shift {
+        // Plain keys of the plugin: R / C = view mode, [ / ] = previous / next colour theme.
+        match vk {
+            0x52 => {
+                v.set_mode(ViewMode::Rendered);
+                return true;
+            }
+            0x43 => {
+                v.set_mode(ViewMode::Classic);
+                return true;
+            }
+            VK_OEM_4 => {
+                v.cycle_theme(false);
+                return true;
+            }
+            VK_OEM_6 => {
+                v.cycle_theme(true);
+                return true;
+            }
+            _ => {}
+        }
+    }
     if vk == VK_ESCAPE && !ctrl && !alt {
         // Esc: close the zoom slider, else clear the selection. With nothing
         // to close or clear, Esc goes on to Lister (F3: closes the window).
@@ -571,7 +596,6 @@ pub fn hook_key(vk: u16) -> bool {
         // Alt+Ctrl is AltGr on many layouts: leave it alone.
         return false;
     }
-    let shift = unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
     v.hotkey(vk, shift)
 }
 
@@ -1037,6 +1061,18 @@ impl Viewer {
             self.store.set(SEC_THEMES, KEY_CURRENT_THEME, &self.settings.theme.key());
         }
         self.saved = (self.mode, self.charset, self.zoom, self.settings.theme);
+    }
+
+    /// Next (`forward`) or previous colour theme of the menu, round.
+    fn cycle_theme(&mut self, forward: bool) {
+        let n = self.settings.themes.len();
+        if n < 2 {
+            return;
+        }
+        let i = self.settings.themes.iter().position(|t| t.id == self.settings.theme).unwrap_or(0);
+        let j = if forward { (i + 1) % n } else { (i + n - 1) % n };
+        let id = self.settings.themes[j].id;
+        self.set_theme(id);
     }
 
     fn set_theme(&mut self, id: ThemeId) {
@@ -2320,6 +2356,7 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
             Some(0)
         }
         WM_KEYDOWN => {
+            dlog!("WM_KEYDOWN vk={wparam:#04x}");
             let v = viewer_of(hwnd)?;
             v.on_key(wparam as u16);
             Some(0)

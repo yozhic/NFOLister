@@ -480,6 +480,8 @@ pub struct Settings {
     pub zoom: i32,
     /// Underline links.
     pub link_underline: bool,
+    /// [Main] DebugLog=1: write %TEMP%\NFOLister.log.
+    pub debug_log: bool,
 
     pub status_font: FontSpec,
     pub status_light: StatusPalette,
@@ -511,6 +513,7 @@ impl Default for Settings {
             glow_radius: 15,
             zoom: ZOOM_DEFAULT,
             link_underline: true,
+            debug_log: false,
             status_font: FontSpec { face: "Segoe UI".into(), size: 9 },
             status_light: StatusPalette::LIGHT,
             status_dark: StatusPalette::DARK,
@@ -572,6 +575,9 @@ impl Settings {
         }
         if let Some(v) = int(SEC_MAIN, "LinkUnderline", 0, 1) {
             s.link_underline = v == 1;
+        }
+        if let Some(v) = int(SEC_MAIN, "DebugLog", 0, 1) {
+            s.debug_log = v == 1;
         }
 
         // [StatusBar]

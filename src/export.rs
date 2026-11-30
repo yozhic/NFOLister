@@ -354,7 +354,13 @@ fn build_pdf(v: &mut Viewer, din: bool) -> Result<Vec<u8>, String> {
     let (ox, oy) = ((pw - w) / 2.0, (ph - h) / 2.0);
     let p = v.pal;
     let mut page = pdf::Page { width: pw, height: ph, images: Vec::new(), layers: Vec::new(), font: None };
-    page.layers.push(pdf::Layer::Rect { x: ox, y: oy, w, h, color: p.back });
+    // Background: the whole page on a normal page (margins in the theme colour),
+    // only the picture on a DIN page.
+    if din {
+        page.layers.push(pdf::Layer::Rect { x: ox, y: oy, w, h, color: p.back });
+    } else {
+        page.layers.push(pdf::Layer::Rect { x: 0.0, y: 0.0, w: pw, h: ph, color: p.back });
+    }
 
     let (face, font) = match v.mode {
         ViewMode::Rendered => (v.settings.rendered_font.face.clone(), v.fonts.rendered),

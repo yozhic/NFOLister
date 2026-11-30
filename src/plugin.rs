@@ -44,7 +44,9 @@ fn guard<T>(fallback: T, f: impl FnOnce() -> T) -> T {
 pub extern "system" fn ListLoadW(parent: HWND, file_to_load: *const u16, show_flags: i32) -> HWND {
     guard(std::ptr::null_mut(), || {
         let path = PathBuf::from(unsafe { from_wide_ptr(file_to_load) });
-        viewer::create(parent, &path, show_flags).unwrap_or(std::ptr::null_mut())
+        let r = viewer::create(parent, &path, show_flags).unwrap_or(std::ptr::null_mut());
+        dlog!("ListLoadW parent={parent:?} file={} flags={show_flags:#x} -> {r:?}", path.display());
+        r
     })
 }
 
@@ -53,7 +55,9 @@ pub extern "system" fn ListLoadNextW(parent: HWND, list_win: HWND, file_to_load:
     guard(LISTPLUGIN_ERROR, || {
         let _ = parent;
         let path = PathBuf::from(unsafe { from_wide_ptr(file_to_load) });
-        if viewer::load_next(list_win, &path, show_flags) { LISTPLUGIN_OK } else { LISTPLUGIN_ERROR }
+        let r = if viewer::load_next(list_win, &path, show_flags) { LISTPLUGIN_OK } else { LISTPLUGIN_ERROR };
+        dlog!("ListLoadNextW parent={parent:?} win={list_win:?} file={} flags={show_flags:#x} -> {r}", path.display());
+        r
     })
 }
 
@@ -65,7 +69,9 @@ pub extern "system" fn ListLoadNextW(parent: HWND, list_win: HWND, file_to_load:
 pub extern "system" fn ListLoad(parent: HWND, file_to_load: *const u8, show_flags: i32) -> HWND {
     guard(std::ptr::null_mut(), || {
         let path = PathBuf::from(unsafe { from_ansi_ptr(file_to_load) });
-        viewer::create(parent, &path, show_flags).unwrap_or(std::ptr::null_mut())
+        let r = viewer::create(parent, &path, show_flags).unwrap_or(std::ptr::null_mut());
+        dlog!("ListLoad (ANSI) file={} flags={show_flags:#x} -> {r:?}", path.display());
+        r
     })
 }
 
@@ -74,7 +80,9 @@ pub extern "system" fn ListLoadNext(parent: HWND, list_win: HWND, file_to_load: 
     guard(LISTPLUGIN_ERROR, || {
         let _ = parent;
         let path = PathBuf::from(unsafe { from_ansi_ptr(file_to_load) });
-        if viewer::load_next(list_win, &path, show_flags) { LISTPLUGIN_OK } else { LISTPLUGIN_ERROR }
+        let r = if viewer::load_next(list_win, &path, show_flags) { LISTPLUGIN_OK } else { LISTPLUGIN_ERROR };
+        dlog!("ListLoadNext (ANSI) win={list_win:?} file={} flags={show_flags:#x} -> {r}", path.display());
+        r
     })
 }
 
@@ -88,7 +96,10 @@ pub extern "system" fn ListSearchText(list_win: HWND, search_string: *const u8, 
 
 #[unsafe(no_mangle)]
 pub extern "system" fn ListCloseWindow(list_win: HWND) {
-    guard((), || viewer::close(list_win))
+    guard((), || {
+        dlog!("ListCloseWindow win={list_win:?}");
+        viewer::close(list_win)
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -117,7 +128,9 @@ pub extern "system" fn ListSearchTextW(list_win: HWND, search_string: *const u16
 #[unsafe(no_mangle)]
 pub extern "system" fn ListSendCommand(list_win: HWND, command: i32, parameter: i32) -> i32 {
     guard(LISTPLUGIN_ERROR, || {
-        if viewer::command(list_win, command, parameter) { LISTPLUGIN_OK } else { LISTPLUGIN_ERROR }
+        let r = if viewer::command(list_win, command, parameter) { LISTPLUGIN_OK } else { LISTPLUGIN_ERROR };
+        dlog!("ListSendCommand win={list_win:?} cmd={command} param={parameter:#x} -> {r}");
+        r
     })
 }
 
