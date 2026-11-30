@@ -4,7 +4,8 @@
 //! NFOLister.ini:
 //!   [Main]       view settings (Mode, Charset, Zoom, fonts, glow, UITheme)
 //!   [StatusBar]  status bar font and colours
-//!   [Themes]     TCPanelsShow, Current (the selected colour theme)
+//!   [Themes]     Current (the selected colour theme)
+//!   [TCPanels]   Show; optional Light*/Dark* colours over the computed ones
 //!   [Theme1]…[Theme8]  user colour themes: Name, Show, Light*/Dark* colours
 
 use infekt_core::nfo_data::NfoCharset;
@@ -12,6 +13,7 @@ use infekt_core::nfo_data::NfoCharset;
 pub const SEC_MAIN: &str = "Main";
 pub const SEC_STATUS: &str = "StatusBar";
 pub const SEC_THEMES: &str = "Themes";
+pub const SEC_TC_PANELS: &str = "TCPanels";
 
 pub const KEY_MODE: &str = "Mode";
 pub const KEY_CHARSET: &str = "Charset";
@@ -161,6 +163,14 @@ pub fn mix(a: Color, b: Color, t: u32) -> Color {
     let ch = |c: Color, shift: u32| (c >> shift) & 0xFF;
     let m = |shift: u32| (ch(a, shift) * (255 - t) + ch(b, shift) * t) / 255;
     m(0) | (m(8) << 8) | (m(16) << 16)
+}
+
+/// HSL luminance on the Windows scale 0…240 (as in the Windows colour dialog).
+pub fn luminance(c: Color) -> i32 {
+    let (r, g, b) = channels(c);
+    let max = r.max(g).max(b) as i32;
+    let min = r.min(g).min(b) as i32;
+    ((max + min) * 240 + 255) / 510
 }
 
 /// Change the HSL luminance by `delta` on the Windows scale 0…240 (the scale
@@ -359,23 +369,48 @@ pub struct Theme {
     pub dark: ViewPalette,
 }
 
-/// Theme "TC Panels": colours of Total Commander's Lister from wincmd.ini
-/// ([Lister] and [ListerDark]). `tc(section, key)` reads wincmd.ini.
-/// Block and glow: FgColor with luminance +31 (light) / −11 (dark) on the
-/// 0…240 scale, glow alpha AA.
-pub fn tc_panels_theme(tc: &dyn Fn(&str, &str) -> Option<String>) -> Theme {
+/// Block colour of "TC Panels" from the text colour: dark text gets lighter
+/// (+22), light text gets darker (−10), middle text stays (Lum 0…240).
+pub fn tc_block_color(fore: Color) -> Color {
+    match luminance(fore) {
+        l if l <= 100 => shift_luminance(fore, 22),
+        l if l >= 140 => shift_luminance(fore, -10),
+        _ => fore,
+    }
+}
+
+/// Theme "TC Panels": colours of Total Commander's file panels from wincmd.ini.
+/// `tc(section, key)` reads wincmd.ini, `user(key)` reads [TCPanels] in
+/// NFOLister.ini: user colours win over the computed ones.
+///
+/// Light from [Colors] and [Lister], dark from [ColorsDark] and [ListerDark]:
+///   Back = BackColor, Text = ForeColor, Block = tc_block_color(ForeColor),
+///   Link = LinkColor, Glow = Block with alpha AA,
+///   InverseSelection=0: SelectionBack = BackColor, SelectionText = MarkColor;
+///   InverseSelection=1: SelectionBack = MarkColor, SelectionText = CursorText.
+/// A missing value takes the default of the table (see the tests).
+pub fn tc_panels_theme(tc: &dyn Fn(&str, &str) -> Option<String>, user: &dyn Fn(&str) -> Option<String>) -> Theme {
     const GLOW_ALPHA: u8 = 0xAA;
-    let part = |sec: &str, d: &ViewPalette, lum: i32| -> ViewPalette {
-        let get = |k: &str| tc(sec, k).and_then(|v| parse_tc_color(&v));
-        let fg = get("FgColor");
-        let block = fg.map(|c| shift_luminance(c, lum)).unwrap_or(d.block);
+    let part = |colors: &str, lister: &str, d: &ViewPalette| -> ViewPalette {
+        let col = |sec: &str, k: &str| tc(sec, k).and_then(|v| parse_tc_color(&v));
+        let back = col(colors, "BackColor");
+        let fore = col(colors, "ForeColor");
+        let mark = col(colors, "MarkColor");
+        let cursor_text = col(colors, "CursorText");
+        let inverse = tc(colors, "InverseSelection").and_then(|v| v.trim().parse::<i32>().ok());
+        let (sel_back, sel_text) = match inverse {
+            Some(0) => (back, mark),
+            Some(1) => (mark, cursor_text),
+            _ => (None, None),
+        };
+        let block = fore.map(tc_block_color).unwrap_or(d.block);
         ViewPalette {
-            back: get("BgColor").unwrap_or(d.back),
-            text: fg.unwrap_or(d.text),
+            back: back.unwrap_or(d.back),
+            text: fore.unwrap_or(d.text),
             block,
-            link: get("LinkColor").unwrap_or(d.link),
-            selection_back: get("BgSelColor").unwrap_or(d.selection_back),
-            selection_text: get("FgSelColor").unwrap_or(d.selection_text),
+            link: col(lister, "LinkColor").unwrap_or(d.link),
+            selection_back: sel_back.unwrap_or(d.selection_back),
+            selection_text: sel_text.unwrap_or(d.selection_text),
             glow: block,
             glow_alpha: GLOW_ALPHA,
         }
@@ -384,29 +419,36 @@ pub fn tc_panels_theme(tc: &dyn Fn(&str, &str) -> Option<String>) -> Theme {
     let light_default = ViewPalette {
         back: rgb(0xFF, 0xFF, 0xFF),
         text: rgb(0x00, 0x00, 0x00),
-        block: rgb(0x20, 0x20, 0x20),
-        link: rgb(0x00, 0x00, 0x80),
+        block: rgb(0x17, 0x17, 0x17),
+        link: rgb(0x00, 0x80, 0xFF),
         selection_back: rgb(0x00, 0x00, 0x00),
         selection_text: rgb(0xFF, 0xFF, 0xFF),
-        glow: rgb(0x20, 0x20, 0x20),
+        glow: rgb(0x17, 0x17, 0x17),
         glow_alpha: GLOW_ALPHA,
     };
     let dark_default = ViewPalette {
         back: rgb(0x20, 0x20, 0x20),
         text: rgb(0xDC, 0xDC, 0xDC),
-        block: rgb(0xC8, 0xC8, 0xC8),
+        block: rgb(0xD1, 0xD1, 0xD1),
         link: rgb(0x80, 0x80, 0xFF),
         selection_back: rgb(0xDC, 0xDC, 0xDC),
         selection_text: rgb(0x20, 0x20, 0x20),
-        glow: rgb(0xC8, 0xC8, 0xC8),
+        glow: rgb(0xD1, 0xD1, 0xD1),
         glow_alpha: GLOW_ALPHA,
     };
-    Theme {
-        id: ThemeId::TcPanels,
-        name: "TC Panels".into(),
-        light: part("Lister", &light_default, 31),
-        dark: part("ListerDark", &dark_default, -11),
+    let mut light = part("Colors", "Lister", &light_default);
+    let mut dark = part("ColorsDark", "ListerDark", &dark_default);
+    light.read("Light", user);
+    dark.read("Dark", user);
+    // Glow follows the block colour (also a user's block colour) unless the user set a glow.
+    for (prefix, p) in [("Light", &mut light), ("Dark", &mut dark)] {
+        if user(&format!("{prefix}Glow")).and_then(|v| parse_rgba(&v)).is_none() {
+            p.glow = p.block;
+            p.glow_alpha = GLOW_ALPHA;
+        }
     }
+    // The name is fixed: a Name key in [TCPanels] is ignored.
+    Theme { id: ThemeId::TcPanels, name: "TC Panels".into(), light, dark }
 }
 
 // ---------------------------------------------------------------------------
@@ -546,8 +588,8 @@ impl Settings {
         }
 
         // [Themes] and [ThemeN]
-        if int(SEC_THEMES, "TCPanelsShow", 0, 1) != Some(0) {
-            s.themes.push(tc_panels_theme(&tc));
+        if int(SEC_TC_PANELS, "Show", 0, 1) != Some(0) {
+            s.themes.push(tc_panels_theme(&tc, &|k: &str| get(SEC_TC_PANELS, k)));
         }
         for n in 1..=MAX_INI_THEMES {
             let sec = format!("Theme{n}");
@@ -666,7 +708,7 @@ mod tests {
     #[test]
     fn ini_themes() {
         let s = settings(&[
-            ("Themes", "TCPanelsShow", "0"),
+            ("TCPanels", "Show", "0"),
             ("Themes", "Current", "3"),
             ("Theme1", "Name", "DOS"),
             ("Theme1", "Show", "1"),
@@ -693,44 +735,87 @@ mod tests {
     fn current_theme_must_exist() {
         let s = settings(&[("Themes", "Current", "2"), ("Theme2", "Name", "X"), ("Theme2", "Show", "0")]);
         assert_eq!(s.theme, ThemeId::Default);
-        let s = settings(&[("Themes", "Current", "tc-panels"), ("Themes", "TCPanelsShow", "0")]);
+        let s = settings(&[("Themes", "Current", "tc-panels"), ("TCPanels", "Show", "0")]);
         assert_eq!(s.theme, ThemeId::Default);
         let s = settings(&[("Themes", "Current", "tc-panels")]);
         assert_eq!(s.theme, ThemeId::TcPanels);
     }
 
+    fn tc_panels(main: &[(&str, &str, &str)], tc: &[(&str, &str, &str)]) -> Theme {
+        let s = settings_with(main, tc);
+        s.themes.into_iter().find(|t| t.id == ThemeId::TcPanels).unwrap()
+    }
+
     #[test]
-    fn tc_panels_from_wincmd() {
-        let s = settings_with(
-            &[],
-            &[
-                ("Lister", "BgColor", "16777215"),
-                ("Lister", "FgColor", "0"),
-                ("Lister", "LinkColor", "$800000"),
-                ("ListerDark", "FgColor", "14474460"),
-                ("ListerDark", "BgSelColor", "-1"),
-            ],
-        );
-        let t = s.themes.iter().find(|t| t.id == ThemeId::TcPanels).unwrap();
+    fn tc_panels_defaults_match_the_table() {
+        let t = tc_panels(&[], &[]);
         assert_eq!(t.light.back, rgb(0xFF, 0xFF, 0xFF));
-        assert_eq!(t.light.text, 0);
-        // $800000 is BGR: blue 0x80.
-        assert_eq!(t.light.link, rgb(0x00, 0x00, 0x80));
-        // Black + 31/240 luminance.
-        assert_eq!(t.light.block, rgb(33, 33, 33));
-        assert_eq!((t.light.glow, t.light.glow_alpha), (rgb(33, 33, 33), 0xAA));
-        // Missing keys: table defaults.
+        assert_eq!(t.light.text, rgb(0, 0, 0));
+        assert_eq!(t.light.block, rgb(0x17, 0x17, 0x17));
+        assert_eq!(t.light.link, rgb(0x00, 0x80, 0xFF));
         assert_eq!(t.light.selection_back, rgb(0, 0, 0));
+        assert_eq!(t.light.selection_text, rgb(0xFF, 0xFF, 0xFF));
+        assert_eq!((t.light.glow, t.light.glow_alpha), (rgb(0x17, 0x17, 0x17), 0xAA));
         assert_eq!(t.dark.back, rgb(0x20, 0x20, 0x20));
         assert_eq!(t.dark.text, rgb(0xDC, 0xDC, 0xDC));
-        // #DCDCDC − 11/240 luminance.
-        assert_eq!(t.dark.block, rgb(208, 208, 208));
+        assert_eq!(t.dark.block, rgb(0xD1, 0xD1, 0xD1));
+        assert_eq!(t.dark.link, rgb(0x80, 0x80, 0xFF));
         assert_eq!(t.dark.selection_back, rgb(0xDC, 0xDC, 0xDC));
-        // No FgColor: block and glow defaults.
-        let d = settings(&[]);
-        let t = d.themes.iter().find(|t| t.id == ThemeId::TcPanels).unwrap();
-        assert_eq!(t.light.block, rgb(0x20, 0x20, 0x20));
-        assert_eq!(t.dark.glow, rgb(0xC8, 0xC8, 0xC8));
+        assert_eq!(t.dark.selection_text, rgb(0x20, 0x20, 0x20));
+        assert_eq!((t.dark.glow, t.dark.glow_alpha), (rgb(0xD1, 0xD1, 0xD1), 0xAA));
+    }
+
+    #[test]
+    fn tc_panels_computed_from_wincmd() {
+        let t = tc_panels(
+            &[],
+            &[
+                ("Colors", "BackColor", "16777215"),
+                ("Colors", "ForeColor", "0"),
+                ("Colors", "MarkColor", "255"),
+                ("Colors", "CursorText", "$00FF00"),
+                ("Colors", "InverseSelection", "1"),
+                ("Lister", "LinkColor", "$800000"),
+                ("ColorsDark", "ForeColor", "14474460"),
+                ("ColorsDark", "BackColor", "2105376"),
+                ("ColorsDark", "MarkColor", "$00FFFF"),
+                ("ColorsDark", "InverseSelection", "0"),
+            ],
+        );
+        // The values computed from black and #DCDCDC equal the table defaults.
+        assert_eq!(t.light.block, rgb(0x17, 0x17, 0x17));
+        assert_eq!(t.dark.block, rgb(0xD1, 0xD1, 0xD1));
+        // $800000 is BGR: blue 0x80.
+        assert_eq!(t.light.link, rgb(0x00, 0x00, 0x80));
+        // InverseSelection=1: MarkColor / CursorText.
+        assert_eq!(t.light.selection_back, rgb(0xFF, 0x00, 0x00));
+        assert_eq!(t.light.selection_text, rgb(0x00, 0xFF, 0x00));
+        // InverseSelection=0: BackColor / MarkColor ($00FFFF is BGR: yellow).
+        assert_eq!(t.dark.selection_back, rgb(0x20, 0x20, 0x20));
+        assert_eq!(t.dark.selection_text, rgb(0xFF, 0xFF, 0x00));
+    }
+
+    #[test]
+    fn tc_panels_user_colours_win_and_name_is_fixed() {
+        let t = tc_panels(
+            &[("TCPanels", "Name", "Mine"), ("TCPanels", "LightBlock", "#010203"), ("TCPanels", "DarkGlow", "#04050680")],
+            &[("Colors", "ForeColor", "0")],
+        );
+        assert_eq!(t.name, "TC Panels");
+        assert_eq!(t.light.block, rgb(1, 2, 3));
+        // Without a user glow, the glow follows the user's block, alpha AA.
+        assert_eq!((t.light.glow, t.light.glow_alpha), (rgb(1, 2, 3), 0xAA));
+        assert_eq!((t.dark.glow, t.dark.glow_alpha), (rgb(4, 5, 6), 0x80));
+    }
+
+    #[test]
+    fn block_rule() {
+        // Middle luminance (101…139) stays.
+        let grey = rgb(0x80, 0x80, 0x80);
+        assert_eq!(super::luminance(grey), 120);
+        assert_eq!(tc_block_color(grey), grey);
+        assert_eq!(super::luminance(rgb(0, 0, 0)), 0);
+        assert_eq!(super::luminance(rgb(255, 255, 255)), 240);
     }
 
     #[test]
@@ -786,8 +871,13 @@ mod tests {
         assert_eq!(s.ui_theme, UiTheme::Tc);
         assert_eq!(s.status_light, StatusPalette::LIGHT);
         assert_eq!(s.status_dark, StatusPalette::DARK);
-        assert_eq!(s.themes[2].light, ViewPalette::LIGHT);
-        assert_eq!(s.themes[2].dark, ViewPalette::DARK);
+        let dos = &s.themes[2];
+        assert_eq!(dos.light.back, rgb(0xDF, 0xE3, 0xE7));
+        assert_eq!((dos.light.glow, dos.light.glow_alpha), (rgb(0x00, 0x38, 0x71), 0xAA));
+        assert_eq!(dos.dark.text, rgb(0x00, 0xFF, 0xFF));
+        assert_eq!((dos.dark.glow, dos.dark.glow_alpha), (rgb(0x00, 0xFF, 0xFF), 0xAA));
+        // [TCPanels] has only Show=1: the colours come from wincmd.ini / table defaults.
+        assert_eq!(s.themes[1].light.block, rgb(0x17, 0x17, 0x17));
     }
 
     #[test]
