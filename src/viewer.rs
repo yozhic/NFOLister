@@ -19,7 +19,7 @@ use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::{
-    CHARSETS, Color, KEY_CHARSET, KEY_CURRENT_THEME, KEY_MODE, KEY_ZOOM, SEC_MAIN, SEC_THEMES, Settings, StatusPalette,
+    CHARSETS, Color, KEY_CHARSET, KEY_CURRENT_THEME, KEY_MODE, KEY_ZOOM, SEC_CACHE, SEC_THEMES, Settings, StatusPalette,
     ThemeId, UiTheme, ViewMode, ViewPalette, ZOOM_DEFAULT, ZOOM_FINE, ZOOM_MAX,
     ZOOM_MIN, clamp_zoom, mix, zoom_step_down, zoom_step_up,
 };
@@ -34,6 +34,8 @@ use crate::wide::wide;
 mod export;
 
 const CLASS_NAME: &str = "NFOListerWindow";
+/// Largest cached document picture (pixels): 16 M = 64 MB at 32 bits.
+const CACHE_MAX_PIXELS: i64 = 16 * 1024 * 1024;
 const MK_SHIFT_FLAG: u32 = 0x0004;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const MK_CONTROL_FLAG: u32 = 0x0008;
@@ -155,6 +157,10 @@ struct Viewer {
     zoom: i32,
     /// Font smoothing of the text area: ClearType on screen, greyscale for export.
     font_quality: u8,
+    /// The whole document drawn once (background, glow, blocks, text): scrolling
+    /// only copies the visible part. (bitmap, width, height, pad): the picture has
+    /// `pad` pixels on each side for the glow. None = draw again.
+    cache: Option<(HBITMAP, i32, i32, i32)>,
     /// Values as in NFOLister.ini: Mode, Charset, Zoom, theme (see save_settings).
     saved: (ViewMode, usize, i32, ThemeId),
     /// Double click + drag: the first word (start, end); the selection grows by words.
@@ -234,6 +240,25 @@ fn text_width(dc: HDC, s: &str) -> i32 {
     let mut sz = SIZE { cx: 0, cy: 0 };
     unsafe { GetTextExtentPoint32W(dc, w.as_ptr(), w.len() as i32, &mut sz) };
     sz.cx
+}
+
+/// Down chevron (⌄) centred at (cx, cy): two strokes, symmetric.
+fn draw_chevron(dc: HDC, cx: i32, cy: i32, dpi: i32, color: u32) {
+    let half = scale(4, dpi).max(3);
+    let h = half / 2 + 1;
+    let width = ((dpi * 3 / 2 + 48) / 96).max(1);
+    let pts = [
+        POINT { x: cx - half, y: cy - h + 1 },
+        POINT { x: cx, y: cy + h },
+        POINT { x: cx + half, y: cy - h + 1 },
+    ];
+    unsafe {
+        let pen = CreatePen(PS_SOLID, width, color);
+        let old = SelectObject(dc, pen);
+        Polyline(dc, pts.as_ptr(), pts.len() as i32);
+        SelectObject(dc, old);
+        DeleteObject(pen);
+    }
 }
 
 fn draw_text(dc: HDC, s: &str, r: &RECT, flags: u32) {
@@ -491,6 +516,7 @@ pub fn create(parent: HWND, path: &Path, show_flags: i32) -> Option<HWND> {
         zoom_rest: 0,
         zoom,
         font_quality: CLEARTYPE_QUALITY as u8,
+        cache: None,
         saved: (settings_mode, settings_charset, zoom, settings_theme),
         word_drag: None,
         sel_mode: SelMode::Stream,
@@ -557,7 +583,8 @@ pub fn hook_key(vk: u16) -> bool {
     let shift = unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
     dlog!("key vk={vk:#04x} ctrl={ctrl} alt={alt} shift={shift} focus={focus:?}");
     if !ctrl && !alt && !shift {
-        // Plain keys of the plugin: R / C = view mode, [ / ] = previous / next colour theme.
+        // Plain keys of the plugin: R / C = view mode, [ / ] = previous / next colour theme,
+        // + / − = zoom.
         match vk {
             0x52 => {
                 v.set_mode(ViewMode::Rendered);
@@ -573,6 +600,15 @@ pub fn hook_key(vk: u16) -> bool {
             }
             VK_OEM_6 => {
                 v.cycle_theme(true);
+                return true;
+            }
+            // + / − without Ctrl: the same zoom steps as Ctrl + plus / minus.
+            VK_OEM_PLUS | VK_ADD => {
+                v.zoom_step(true);
+                return true;
+            }
+            VK_OEM_MINUS | VK_SUBTRACT => {
+                v.zoom_step(false);
                 return true;
             }
             _ => {}
@@ -658,7 +694,84 @@ fn resolve_dark(settings: &Settings, show_flags: i32) -> bool {
 // Viewer
 
 impl Viewer {
+    fn drop_cache(&mut self) {
+        if let Some((bmp, _, _, _)) = self.cache.take() {
+            unsafe { DeleteObject(bmp) };
+        }
+    }
+
+    /// Draw the whole document into the cache bitmap (once per change of file,
+    /// mode, theme, zoom or fonts). False if it is too large or GDI fails.
+    fn build_cache(&mut self, like: HDC) -> bool {
+        let (cw, chh) = self.content_size();
+        // Room for the glow around the document.
+        let pad = if self.mode == ViewMode::Rendered && self.settings.glow {
+            scale(self.settings.glow_radius, self.content_dpi()).max(0)
+        } else {
+            0
+        };
+        let (w, h) = (cw + 2 * pad, chh + 2 * pad);
+        if cw <= 0 || chh <= 0 || w as i64 * h as i64 > CACHE_MAX_PIXELS {
+            return false;
+        }
+        unsafe {
+            let bmp = CreateCompatibleBitmap(like, w, h);
+            if bmp.is_null() {
+                return false;
+            }
+            let dc = CreateCompatibleDC(like);
+            let old = SelectObject(dc, bmp);
+            SetBkMode(dc, TRANSPARENT as _);
+            // Draw with the whole picture as the "view", no selection: the view is
+            // wider than the document by 2·pad, so the centring shifts it right by pad;
+            // top = −pad shifts it down by pad.
+            let (top, left, view) = (self.top, self.left, self.view);
+            self.top = -pad;
+            self.left = 0;
+            self.view = rect(0, 0, w, h);
+            fill(dc, &self.view, self.pal.back);
+            if self.mode == ViewMode::Rendered && self.settings.glow {
+                self.paint_glow(dc);
+            }
+            match self.mode {
+                ViewMode::Classic => self.paint_classic(dc),
+                ViewMode::Rendered => self.paint_rendered(dc),
+            }
+            (self.top, self.left, self.view) = (top, left, view);
+            SelectObject(dc, old);
+            DeleteDC(dc);
+            self.cache = Some((bmp, w, h, pad));
+        }
+        true
+    }
+
+    /// Copy the visible part of the cached document to `dc`. False: no cache.
+    fn blit_cache(&mut self, dc: HDC) -> bool {
+        if self.cache.is_none() && !self.build_cache(dc) {
+            return false;
+        }
+        let Some((bmp, w, h, pad)) = self.cache else { return false };
+        // Screen position of the cached picture's top left corner.
+        let sx = self.center_offset() - self.left - pad;
+        let sy = -self.top - pad;
+        let (dst_x, src_x) = if sx >= 0 { (sx, 0) } else { (0, -sx) };
+        let (dst_y, src_y) = if sy >= 0 { (sy, 0) } else { (0, -sy) };
+        let cw = (self.view_w() - dst_x).min(w - src_x);
+        let ch = (self.view_h() - dst_y).min(h - src_y);
+        if cw > 0 && ch > 0 {
+            unsafe {
+                let src = CreateCompatibleDC(dc);
+                let old = SelectObject(src, bmp);
+                BitBlt(dc, self.view.left + dst_x, self.view.top + dst_y, cw, ch, src, src_x, src_y, SRCCOPY);
+                SelectObject(src, old);
+                DeleteDC(src);
+            }
+        }
+        true
+    }
+
     fn make_fonts(&mut self) {
+        self.drop_cache();
         self.fonts.delete();
         let s = &self.settings;
         // Text is zoomed, the status bar is not.
@@ -782,6 +895,7 @@ impl Viewer {
     }
 
     fn after_load(&mut self) {
+        self.drop_cache();
         self.extract_content();
         self.top = 0;
         self.left = 0;
@@ -806,6 +920,7 @@ impl Viewer {
         if dark == self.dark {
             return;
         }
+        self.drop_cache();
         self.dark = dark;
         self.pal = self.settings.view_palette(dark);
         self.spal = self.settings.status_palette(dark);
@@ -1026,6 +1141,7 @@ impl Viewer {
         if mode == self.mode {
             return;
         }
+        self.drop_cache();
         // Keep the first visible line.
         let (_, ch_old) = self.cell();
         let row = (self.top / ch_old.max(1)) as i32;
@@ -1049,13 +1165,13 @@ impl Viewer {
     fn save_settings(&mut self) {
         let (mode, charset, zoom, theme) = self.saved;
         if self.mode != mode {
-            self.store.set(SEC_MAIN, KEY_MODE, self.mode.key());
+            self.store.set(SEC_CACHE, KEY_MODE, self.mode.key());
         }
         if self.charset != charset {
-            self.store.set(SEC_MAIN, KEY_CHARSET, CHARSETS[self.charset].0);
+            self.store.set(SEC_CACHE, KEY_CHARSET, CHARSETS[self.charset].0);
         }
         if self.zoom != zoom {
-            self.store.set(SEC_MAIN, KEY_ZOOM, &self.zoom.to_string());
+            self.store.set(SEC_CACHE, KEY_ZOOM, &self.zoom.to_string());
         }
         if self.settings.theme != theme {
             self.store.set(SEC_THEMES, KEY_CURRENT_THEME, &self.settings.theme.key());
@@ -1079,6 +1195,7 @@ impl Viewer {
         if !self.settings.themes.iter().any(|t| t.id == id) {
             return;
         }
+        self.drop_cache();
         self.settings.theme = id;
         self.pal = self.settings.view_palette(self.dark);
         self.invalidate();
@@ -1113,12 +1230,16 @@ impl Viewer {
                 );
                 SelectObject(mem, old);
             } else {
-                if self.mode == ViewMode::Rendered && self.settings.glow {
-                    self.paint_glow(mem);
-                }
-                match self.mode {
-                    ViewMode::Classic => self.paint_classic(mem),
-                    ViewMode::Rendered => self.paint_rendered(mem),
+                // Normally a copy from the document cache; a too large
+                // document is drawn here, visible rows only.
+                if !self.blit_cache(mem) {
+                    if self.mode == ViewMode::Rendered && self.settings.glow {
+                        self.paint_glow(mem);
+                    }
+                    match self.mode {
+                        ViewMode::Classic => self.paint_classic(mem),
+                        ViewMode::Rendered => self.paint_rendered(mem),
+                    }
                 }
                 self.paint_selection(mem);
             }
@@ -1449,14 +1570,24 @@ impl Viewer {
             let bottom = sr.bottom - gap;
             let hover = self.hover;
             let mut items: Vec<(RECT, StatusItem)> = Vec::new();
-            let mut item_box = |dc: HDC, r: RECT, item: StatusItem, label: &str, active: bool, align: u32| {
+            // Width of the chevron area of a menu button (text … ⌄).
+            let chev_w = scale(12, self.dpi);
+            let dpi = self.dpi;
+            let mut item_box = |dc: HDC, r: RECT, item: StatusItem, label: &str, active: bool, chevron: bool| {
                 if active {
                     fill(dc, &r, p.active_back);
                 } else if hover == Some(item) {
                     fill(dc, &r, mix(p.back, p.active_back, 140));
                 }
-                SetTextColor(dc, if active { p.active_text } else { p.text });
-                draw_text(dc, label, &r, align | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                let color = if active { p.active_text } else { p.text };
+                SetTextColor(dc, color);
+                let text_r = if chevron { rect(r.left, r.top, r.right - chev_w, r.bottom) } else { r };
+                draw_text(dc, label, &text_r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                if chevron {
+                    // Text ends at right − chev_w − pad; chevron after pad / 2, then pad to the edge.
+                    let half = scale(4, dpi).max(3);
+                    draw_chevron(dc, r.right - chev_w - pad / 2 + half, (r.top + r.bottom) / 2, dpi, color);
+                }
                 items.push((r, item));
             };
 
@@ -1467,7 +1598,7 @@ impl Viewer {
                 (StatusItem::Classic, "Classic", self.mode == ViewMode::Classic),
             ] {
                 let w = text_width(dc, label) + pad * 2;
-                item_box(dc, rect(x, top, x + w, bottom), item, label, active, DT_CENTER);
+                item_box(dc, rect(x, top, x + w, bottom), item, label, active, false);
                 x += w + gap;
             }
 
@@ -1475,17 +1606,17 @@ impl Viewer {
             x += pad / 2;
             fill(dc, &rect(x, top + gap * 2, x + 1, bottom - gap * 2), p.border);
             x += pad / 2 + gap;
-            let tl = format!("Theme: {}  \u{25BE}", self.settings.current_theme().name);
-            let tw = text_width(dc, &tl) + pad * 2;
-            item_box(dc, rect(x, top, x + tw, bottom), StatusItem::Theme, &tl, false, DT_CENTER);
+            let tl = format!("Theme: {}", self.settings.current_theme().name);
+            let tw = text_width(dc, &tl) + pad * 2 + chev_w;
+            item_box(dc, rect(x, top, x + tw, bottom), StatusItem::Theme, &tl, false, true);
             x += tw + gap;
 
             // Right: zoom, then charset.
-            let label = format!("{}  \u{25BE}", self.charset_label());
-            let w = text_width(dc, &label) + pad * 2;
+            let label = self.charset_label();
+            let w = text_width(dc, &label) + pad * 2 + chev_w;
             let right = sr.right - gap;
             let left = (right - w).max(x + pad);
-            item_box(dc, rect(left, top, right, bottom), StatusItem::Charset, &label, false, DT_CENTER);
+            item_box(dc, rect(left, top, right, bottom), StatusItem::Charset, &label, false, true);
 
             let zl = format!("{} %", self.zoom);
             // Fixed width (widest value) so the item does not jump while zooming.
@@ -1496,7 +1627,7 @@ impl Viewer {
             let popup_open = !self.zoom_popup.is_null();
             if zr - zw > x + pad {
                 fill(dc, &rect(sep, top + gap * 2, sep + 1, bottom - gap * 2), p.border);
-                item_box(dc, rect(zr - zw, top, zr, bottom), StatusItem::Zoom, &zl, popup_open, DT_CENTER);
+                item_box(dc, rect(zr - zw, top, zr, bottom), StatusItem::Zoom, &zl, popup_open, false);
             }
             self.status_items = items;
             SelectObject(dc, old);
@@ -1817,6 +1948,7 @@ impl Viewer {
 
 impl Drop for Viewer {
     fn drop(&mut self) {
+        self.drop_cache();
         self.fonts.delete();
     }
 }

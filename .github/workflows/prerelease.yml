@@ -30,11 +30,24 @@ jobs:
       - name: Package
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force dist | Out-Null
+          New-Item -ItemType Directory -Force dist, dist\docs | Out-Null
           Copy-Item target\x86_64-pc-windows-msvc\release\nfolister.dll dist\NFOLister.wlx64
           Copy-Item target\i686-pc-windows-msvc\release\nfolister.dll dist\NFOLister.wlx
-          Copy-Item pluginst.inf, NFOLister.sample.ini, LICENSE.txt dist\
-          Get-ChildItem dist
+          Copy-Item pluginst.inf, NFOLister.sample.ini dist\
+          Copy-Item LICENSE.txt, README.md, docs\README_RU.md, docs\DEVMEMO.md dist\docs\
+          # In the package both READMEs are in docs\: fix the links between them.
+          $utf8 = New-Object System.Text.UTF8Encoding($false)
+          $en = (Resolve-Path dist\docs\README.md).Path
+          $t = [IO.File]::ReadAllText($en).Replace('](docs/README_RU.md)', '](README_RU.md)')
+          if ($t -notmatch '\]\(README_RU\.md\)') { throw "README.md: link to README_RU.md not found" }
+          [IO.File]::WriteAllText($en, $t, $utf8)
+          $ru = (Resolve-Path dist\docs\README_RU.md).Path
+          $t = [regex]::Replace([IO.File]::ReadAllText($ru), '\]\(\.\./README\.md\)', '](README.md)', 'IgnoreCase')
+          $t = $t.Replace('\]\(\.\./LICENSE\.txt\)', '](LICENSE.txt)', 'IgnoreCase')
+          if ($t -notmatch '\]\(README\.md\)') { throw "README_RU.md: link to README.md not found" }
+          if ($t -notmatch '\]\(LICENSE\.txt\)') { throw "README_RU.md: link to LICENSE.txt not found" }
+          [IO.File]::WriteAllText($ru, $t, $utf8)
+          Get-ChildItem -Recurse dist | ForEach-Object { Write-Host $_.FullName }
 
       - name: Check exported functions
         shell: pwsh
@@ -75,4 +88,4 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: "NFOLister-pre-${{ steps.getdate.outputs.current_date_time }}"
-          path: dist/*
+          path: dist/

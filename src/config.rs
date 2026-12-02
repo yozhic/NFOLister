@@ -2,16 +2,20 @@
 //! Platform independent. Reading and writing of ini files is in `ini.rs`.
 //!
 //! NFOLister.ini:
-//!   [Main]       view settings (Mode, Charset, Zoom, fonts, glow, UITheme)
-//!   [StatusBar]  status bar font and colours
+//!   [Cache]        written by the plugin: Mode, Charset, Zoom
+//!   [Preferences]  edited by hand: UITheme, fonts, block size, glow, links, DebugLog
+//!   [UIStatusBar]  status bar font and colours
 //!   [Themes]     Current (the selected colour theme)
 //!   [TCPanels]   Show; optional Light*/Dark* colours over the computed ones
 //!   [Theme1]…[Theme8]  user colour themes: Name, Show, Light*/Dark* colours
 
 use infekt_core::nfo_data::NfoCharset;
 
-pub const SEC_MAIN: &str = "Main";
-pub const SEC_STATUS: &str = "StatusBar";
+/// Values the plugin writes itself: Mode, Charset, Zoom.
+pub const SEC_CACHE: &str = "Cache";
+/// Settings edited by hand.
+pub const SEC_PREFS: &str = "Preferences";
+pub const SEC_STATUS: &str = "UIStatusBar";
 pub const SEC_THEMES: &str = "Themes";
 pub const SEC_TC_PANELS: &str = "TCPanels";
 
@@ -480,7 +484,7 @@ pub struct Settings {
     pub zoom: i32,
     /// Underline links.
     pub link_underline: bool,
-    /// [Main] DebugLog=1: write %TEMP%\NFOLister.log.
+    /// [Preferences] DebugLog=1: write %TEMP%\NFOLister.log.
     pub debug_log: bool,
 
     pub status_font: FontSpec,
@@ -543,44 +547,44 @@ impl Settings {
             }
         };
 
-        // [Main]
-        if let Some(m) = get(SEC_MAIN, KEY_MODE).and_then(|v| ViewMode::parse(&v)) {
+        // [Cache] and [Preferences]
+        if let Some(m) = get(SEC_CACHE, KEY_MODE).and_then(|v| ViewMode::parse(&v)) {
             s.mode = m;
         }
-        if let Some(c) = get(SEC_MAIN, KEY_CHARSET).and_then(|v| charset_index(&v)) {
+        if let Some(c) = get(SEC_CACHE, KEY_CHARSET).and_then(|v| charset_index(&v)) {
             s.charset = c;
         }
-        if let Some(t) = get(SEC_MAIN, KEY_UI_THEME).and_then(|v| UiTheme::parse(&v)) {
+        if let Some(t) = get(SEC_PREFS, KEY_UI_THEME).and_then(|v| UiTheme::parse(&v)) {
             s.ui_theme = t;
         }
-        font(SEC_MAIN, "ClassicFont", "ClassicFontSize", &mut s.classic_font);
-        font(SEC_MAIN, "RenderedFont", "RenderedFontSize", &mut s.rendered_font);
+        font(SEC_PREFS, "ClassicFont", "ClassicFontSize", &mut s.classic_font);
+        font(SEC_PREFS, "RenderedFont", "RenderedFontSize", &mut s.rendered_font);
         if s.classic_font.size == 0 {
             s.classic_font.size = 10;
         }
-        if let Some(v) = int(SEC_MAIN, "BlockWidth", 2, 64) {
+        if let Some(v) = int(SEC_PREFS, "BlockWidth", 2, 64) {
             s.block_width = v;
         }
-        if let Some(v) = int(SEC_MAIN, "BlockHeight", 2, 128) {
+        if let Some(v) = int(SEC_PREFS, "BlockHeight", 2, 128) {
             s.block_height = v;
         }
-        if let Some(v) = int(SEC_MAIN, "Glow", 0, 1) {
+        if let Some(v) = int(SEC_PREFS, "Glow", 0, 1) {
             s.glow = v == 1;
         }
-        if let Some(v) = int(SEC_MAIN, "GlowRadius", 0, 64) {
+        if let Some(v) = int(SEC_PREFS, "GlowRadius", 0, 64) {
             s.glow_radius = v;
         }
-        if let Some(v) = int(SEC_MAIN, KEY_ZOOM, 1, 10_000) {
+        if let Some(v) = int(SEC_CACHE, KEY_ZOOM, 1, 10_000) {
             s.zoom = clamp_zoom(v);
         }
-        if let Some(v) = int(SEC_MAIN, "LinkUnderline", 0, 1) {
+        if let Some(v) = int(SEC_PREFS, "LinkUnderline", 0, 1) {
             s.link_underline = v == 1;
         }
-        if let Some(v) = int(SEC_MAIN, "DebugLog", 0, 1) {
+        if let Some(v) = int(SEC_PREFS, "DebugLog", 0, 1) {
             s.debug_log = v == 1;
         }
 
-        // [StatusBar]
+        // [UIStatusBar]
         font(SEC_STATUS, "Font", "FontSize", &mut s.status_font);
         if s.status_font.size == 0 {
             s.status_font.size = 9;
@@ -677,23 +681,24 @@ mod tests {
     #[test]
     fn main_and_status_bar() {
         let s = settings(&[
-            ("Main", "Mode", "Classic"),
-            ("Main", "Charset", "UTF-8"),
-            ("Main", "UITheme", "dark"),
-            ("Main", "ClassicFont", "Lucida Console"),
-            ("Main", "ClassicFontSize", "12"),
-            ("Main", "BlockWidth", "8"),
-            ("Main", "BlockHeight", "1000"),
-            ("Main", "Glow", "0"),
-            ("Main", "GlowRadius", "20"),
-            ("Main", "LinkUnderline", "0"),
-            ("Main", "Zoom", "120"),
-            ("StatusBar", "Font", "Tahoma"),
-            ("StatusBar", "FontSize", "11"),
-            ("StatusBar", "LightActiveText", "#444444"),
-            ("StatusBar", "DarkBorder", "#010203"),
-            // Old single-section keys are not read any more.
+            ("Cache", "Mode", "Classic"),
+            ("Cache", "Charset", "UTF-8"),
+            ("Preferences", "UITheme", "dark"),
+            ("Preferences", "ClassicFont", "Lucida Console"),
+            ("Preferences", "ClassicFontSize", "12"),
+            ("Preferences", "BlockWidth", "8"),
+            ("Preferences", "BlockHeight", "1000"),
+            ("Preferences", "Glow", "0"),
+            ("Preferences", "GlowRadius", "20"),
+            ("Preferences", "LinkUnderline", "0"),
+            ("Cache", "Zoom", "120"),
+            ("UIStatusBar", "Font", "Tahoma"),
+            ("UIStatusBar", "FontSize", "11"),
+            ("UIStatusBar", "LightActiveText", "#444444"),
+            ("UIStatusBar", "DarkBorder", "#010203"),
+            // Old sections are not read any more.
             ("NFOLister", "Mode", "rendered"),
+            ("Main", "Glow", "1"),
         ]);
         assert_eq!(s.mode, ViewMode::Classic);
         assert_eq!(CHARSETS[s.charset].0, "utf-8");
@@ -707,8 +712,8 @@ mod tests {
         assert_eq!(s.status_font, FontSpec { face: "Tahoma".into(), size: 11 });
         assert_eq!(s.status_light.active_text, rgb(0x44, 0x44, 0x44));
         assert_eq!(s.status_dark.border, rgb(1, 2, 3));
-        assert_eq!(settings(&[("Main", "Zoom", "5000")]).zoom, ZOOM_MAX);
-        assert_eq!(settings(&[("Main", "Zoom", "bad")]).zoom, ZOOM_DEFAULT);
+        assert_eq!(settings(&[("Cache", "Zoom", "5000")]).zoom, ZOOM_MAX);
+        assert_eq!(settings(&[("Cache", "Zoom", "bad")]).zoom, ZOOM_DEFAULT);
     }
 
     #[test]

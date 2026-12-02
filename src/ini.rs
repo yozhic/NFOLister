@@ -124,6 +124,24 @@ pub fn wincmd_ini() -> Option<PathBuf> {
     None
 }
 
+pub const SAMPLE_INI_NAME: &str = "NFOLister.sample.ini";
+
+/// No NFOLister.ini anywhere: copy NFOLister.sample.ini from the plugin folder,
+/// first to the plugin folder, then (read-only folder) next to wincmd.ini.
+fn create_from_sample(plugin_ini: Option<&Path>, side_ini: Option<&Path>) {
+    let exists = |p: Option<&Path>| p.is_some_and(file_exists);
+    if exists(plugin_ini) || exists(side_ini) {
+        return;
+    }
+    let Some(sample) = plugin_dir().map(|d| d.join(SAMPLE_INI_NAME)).filter(|p| file_exists(p)) else { return };
+    for target in [plugin_ini, side_ini].into_iter().flatten() {
+        if std::fs::copy(&sample, target).is_ok() {
+            dlog!("created {} from {}", target.display(), sample.display());
+            return;
+        }
+    }
+}
+
 pub fn read_string(file: &Path, section: &str, key: &str) -> Option<String> {
     let f = wide_path(file);
     let s = wide(section);
@@ -162,6 +180,7 @@ impl Store {
         let wincmd = wincmd_ini();
         let plugin = plugin_dir().map(|d| d.join(PLUGIN_INI_NAME));
         let side = wincmd.as_ref().and_then(|w| w.parent().map(|d| d.join(PLUGIN_INI_NAME)));
+        create_from_sample(plugin.as_deref(), side.as_deref());
         let (read, target) = paths::plan(plugin, side.clone(), file_exists, file_writable);
         Store { read, target, fallback: side, wincmd }
     }

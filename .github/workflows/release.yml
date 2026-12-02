@@ -30,11 +30,24 @@ jobs:
       - name: Package
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force dist | Out-Null
+          New-Item -ItemType Directory -Force dist, dist\docs | Out-Null
           Copy-Item target\x86_64-pc-windows-msvc\release\nfolister.dll dist\NFOLister.wlx64
           Copy-Item target\i686-pc-windows-msvc\release\nfolister.dll dist\NFOLister.wlx
-          Copy-Item pluginst.inf, NFOLister.sample.ini, LICENSE.txt dist\
-          Get-ChildItem dist
+          Copy-Item pluginst.inf, NFOLister.sample.ini dist\
+          Copy-Item LICENSE.txt, README.md, docs\README_RU.md, docs\DEVMEMO.md dist\docs\
+          # In the package both READMEs are in docs\: fix the links between them.
+          $utf8 = New-Object System.Text.UTF8Encoding($false)
+          $en = (Resolve-Path dist\docs\README.md).Path
+          $t = [IO.File]::ReadAllText($en).Replace('](docs/README_RU.md)', '](README_RU.md)')
+          if ($t -notmatch '\]\(README_RU\.md\)') { throw "README.md: link to README_RU.md not found" }
+          [IO.File]::WriteAllText($en, $t, $utf8)
+          $ru = (Resolve-Path dist\docs\README_RU.md).Path
+          $t = [regex]::Replace([IO.File]::ReadAllText($ru), '\]\(\.\./README\.md\)', '](README.md)', 'IgnoreCase')
+          $t = $t.Replace('\]\(\.\./LICENSE\.txt\)', '](LICENSE.txt)', 'IgnoreCase')
+          if ($t -notmatch '\]\(README\.md\)') { throw "README_RU.md: link to README.md not found" }
+          if ($t -notmatch '\]\(LICENSE\.txt\)') { throw "README_RU.md: link to LICENSE.txt not found" }
+          [IO.File]::WriteAllText($ru, $t, $utf8)
+          Get-ChildItem -Recurse dist | ForEach-Object { Write-Host $_.FullName }
 
       - name: Check exported functions
         shell: pwsh
@@ -56,17 +69,34 @@ jobs:
             }
           }
 
-      - uses: actions/upload-artifact@v7
-        with:
-          name: NFOLister
-          path: dist/*
+      - name: Read version from Cargo.toml
+        id: version
+        shell: pwsh
+        run: |
+          $m = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $m) { throw "version not found in Cargo.toml" }
+          $v = $m.Matches[0].Groups[1].Value
+          Write-Host "Version: $v"
+          "version=$v" >> $env:GITHUB_OUTPUT
 
-      - name: Release (tags only)
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Check version resource
+        shell: pwsh
+        run: |
+          $v = "${{ steps.version.outputs.version }}"
+          foreach ($f in "dist\NFOLister.wlx","dist\NFOLister.wlx64") {
+            $vi = (Get-Item $f).VersionInfo
+            Write-Host "== $f"; $vi | Format-List FileDescription,FileVersion,ProductName,ProductVersion,CompanyName,LegalCopyright,InternalName,OriginalFilename,Comments | Out-String | Write-Host
+            if ($vi.ProductName -ne "NFOLister") { throw "$f has no version resource" }
+            if (-not $vi.FileVersion.StartsWith("$v.")) { throw "${f}: FileVersion $($vi.FileVersion) does not match Cargo.toml $v" }
+          }
+
+      - name: Publish release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $zip = "NFOLister-${env:GITHUB_REF_NAME}.zip"
+          $v = "${{ steps.version.outputs.version }}"
+          $zip = "NFOLister-$v.zip"
           Compress-Archive -Path dist\* -DestinationPath $zip
-          gh release create $env:GITHUB_REF_NAME $zip --title $env:GITHUB_REF_NAME --generate-notes
+          # Tag v<version> on this commit; fails if the release already exists.
+          gh release create "v$v" $zip --title "NFOLister $v" --target $env:GITHUB_SHA --generate-notes

@@ -9,10 +9,10 @@ pub mod png;
 pub mod textops;
 
 #[cfg(windows)]
-mod ini;
-#[cfg(windows)]
 #[macro_use]
 mod log;
+#[cfg(windows)]
+mod ini;
 #[cfg(windows)]
 mod keyhook;
 #[cfg(windows)]
