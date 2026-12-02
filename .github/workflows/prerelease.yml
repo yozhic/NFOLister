@@ -43,7 +43,7 @@ jobs:
           [IO.File]::WriteAllText($en, $t, $utf8)
           $ru = (Resolve-Path dist\docs\README_RU.md).Path
           $t = [regex]::Replace([IO.File]::ReadAllText($ru), '\]\(\.\./README\.md\)', '](README.md)', 'IgnoreCase')
-          $t = $t.Replace('\]\(\.\./LICENSE\.txt\)', '](LICENSE.txt)', 'IgnoreCase')
+          $t = [regex]::Replace($t, '\]\(\.\./LICENSE\.txt\)', '](LICENSE.txt)', 'IgnoreCase')
           if ($t -notmatch '\]\(README\.md\)') { throw "README_RU.md: link to README.md not found" }
           if ($t -notmatch '\]\(LICENSE\.txt\)') { throw "README_RU.md: link to LICENSE.txt not found" }
           [IO.File]::WriteAllText($ru, $t, $utf8)
