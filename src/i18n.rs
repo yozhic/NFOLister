@@ -49,19 +49,6 @@ pub const STRINGS: &[(&str, &str, &str)] = &[
     ("Messages", "ErrTooLargePdf", "The picture is too large for one PDF page (%1 × %2 pt)."),
 ];
 
-/// Translation keys of the charsets, in the order of config::CHARSETS.
-pub const CHARSET_KEYS: &[&str] = &[
-    "CharsetAuto",
-    "CharsetCp437",
-    "CharsetUtf8",
-    "CharsetUtf16",
-    "CharsetWindows1252",
-    "CharsetCp437InUtf8",
-    "CharsetCp437InUtf16",
-    "CharsetCp437Double",
-    "CharsetCp437Strict",
-];
-
 /// Parse a .lng file: Key=Text lines.
 pub fn parse(text: &str) -> HashMap<String, String> {
     let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
@@ -121,6 +108,7 @@ pub fn trf(key: &str, args: &[&str]) -> String {
 
 /// Contents of a .lng file: every key with its English text as a comment;
 /// `with_english` = the English text as the value (template), else empty.
+#[cfg(test)]
 pub fn make_file(header: &str, with_english: bool) -> String {
     let mut out = String::from(header);
     let mut group = "";
@@ -164,8 +152,7 @@ mod tests {
         let n = keys.len();
         keys.dedup();
         assert_eq!(keys.len(), n, "duplicate keys");
-        assert_eq!(CHARSET_KEYS.len(), crate::config::CHARSETS.len());
-        for k in CHARSET_KEYS {
+        for (_, k, _) in crate::config::CHARSETS {
             assert_ne!(english(k), "?", "{k}");
         }
     }

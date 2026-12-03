@@ -23,7 +23,7 @@ use crate::config::{
     ThemeId, UiTheme, ViewMode, ViewPalette, ZOOM_DEFAULT, ZOOM_FINE, ZOOM_MAX,
     ZOOM_MIN, clamp_zoom, mix, zoom_step_down, zoom_step_up,
 };
-use crate::i18n::{CHARSET_KEYS, tr, trf};
+use crate::i18n::{tr, trf};
 use crate::keyhook;
 use crate::glow::Mask;
 use crate::ini::{self, Store};
@@ -289,18 +289,13 @@ fn viewer_of(hwnd: HWND) -> Option<&'static mut Viewer> {
     if hwnd.is_null() {
         return None;
     }
-    let class = class_name_of(hwnd);
-    if class != CLASS_NAME {
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    if String::from_utf16_lossy(&buf[..n.max(0) as usize]) != CLASS_NAME {
         return None;
     }
     let p = unsafe { get_ptr(hwnd) };
     if p.is_null() { None } else { Some(unsafe { &mut *p }) }
-}
-
-fn class_name_of(hwnd: HWND) -> String {
-    let mut buf = [0u16; 64];
-    let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
-    String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
 /// Rectangle of a block shape in the cell (x, y, cw, ch) and its density:
@@ -398,13 +393,23 @@ fn ensure_class() -> bool {
 
 fn release_class() {
     if LIVE_WINDOWS.fetch_sub(1, Ordering::SeqCst) == 1 {
-        let name = wide(CLASS_NAME);
-        let zname = wide(ZOOM_CLASS_NAME);
-        unsafe {
-            UnregisterClassW(name.as_ptr(), ini::module_handle());
-            UnregisterClassW(zname.as_ptr(), ini::module_handle());
-        }
+        unregister_classes();
     }
+}
+
+fn unregister_classes() {
+    for name in [CLASS_NAME, ZOOM_CLASS_NAME] {
+        let name = wide(name);
+        unsafe { UnregisterClassW(name.as_ptr(), ini::module_handle()) };
+    }
+}
+
+/// Load a file with the given charset.
+fn load_nfo(path: &Path, charset: usize) -> (NfoData, Result<(), String>) {
+    let mut nfo = NfoData::new();
+    nfo.set_charset(CHARSETS[charset].2);
+    let r = nfo.load_from_file(path);
+    (nfo, r)
 }
 
 // ---------------------------------------------------------------------------
@@ -416,9 +421,8 @@ pub fn create(parent: HWND, path: &Path, show_flags: i32) -> Option<HWND> {
     crate::log::set_enabled(settings.debug_log);
     ini::load_language(&settings.language);
 
-    let mut nfo = NfoData::new();
-    nfo.set_charset(CHARSETS[settings.charset].2);
-    let error = match nfo.load_from_file(path) {
+    let (nfo, r) = load_nfo(path, settings.charset);
+    let error = match r {
         Ok(()) => None,
         // Auto detection failed: let Lister try other plugins or its own viewer.
         Err(_) if settings.charset == 0 => return None,
@@ -450,8 +454,7 @@ pub fn create(parent: HWND, path: &Path, show_flags: i32) -> Option<HWND> {
     };
     if hwnd.is_null() {
         if LIVE_WINDOWS.load(Ordering::SeqCst) == 0 {
-            let name = wide(CLASS_NAME);
-            unsafe { UnregisterClassW(name.as_ptr(), ini::module_handle()) };
+            unregister_classes();
         }
         return None;
     }
@@ -549,9 +552,8 @@ pub fn create(parent: HWND, path: &Path, show_flags: i32) -> Option<HWND> {
 
 pub fn load_next(hwnd: HWND, path: &Path, show_flags: i32) -> bool {
     let Some(v) = viewer_of(hwnd) else { return false };
-    let mut nfo = NfoData::new();
-    nfo.set_charset(CHARSETS[v.charset].2);
-    match nfo.load_from_file(path) {
+    let (nfo, r) = load_nfo(path, v.charset);
+    match r {
         Ok(()) => v.error = None,
         Err(_) if v.charset == 0 => return false,
         Err(e) => v.error = Some(e),
@@ -566,13 +568,12 @@ pub fn load_next(hwnd: HWND, path: &Path, show_flags: i32) -> bool {
 }
 
 pub fn close(hwnd: HWND) {
-    if viewer_of(hwnd).is_none() {
-        unsafe { DestroyWindow(hwnd) };
-        return;
-    }
+    let ours = viewer_of(hwnd).is_some();
     unsafe { DestroyWindow(hwnd) };
-    keyhook::remove();
-    release_class();
+    if ours {
+        keyhook::remove();
+        release_class();
+    }
 }
 
 /// Called by the keyboard hook for every key press in the thread.
@@ -703,23 +704,23 @@ impl Viewer {
     }
 
     /// Draw the whole document into the cache bitmap (once per change of file,
-    /// mode, theme, zoom or fonts). False if it is too large or GDI fails.
-    fn build_cache(&mut self, like: HDC) -> bool {
+    /// mode, theme, zoom or fonts). No cache if it is too large or GDI fails.
+    fn build_cache(&mut self, like: HDC) {
         let (cw, chh) = self.content_size();
         // Room for the glow around the document.
         let pad = if self.mode == ViewMode::Rendered && self.settings.glow {
-            scale(self.settings.glow_radius, self.content_dpi()).max(0)
+            scale(self.settings.glow_radius, self.content_dpi())
         } else {
             0
         };
         let (w, h) = (cw + 2 * pad, chh + 2 * pad);
         if cw <= 0 || chh <= 0 || w as i64 * h as i64 > CACHE_MAX_PIXELS {
-            return false;
+            return;
         }
         unsafe {
             let bmp = CreateCompatibleBitmap(like, w, h);
             if bmp.is_null() {
-                return false;
+                return;
             }
             let dc = CreateCompatibleDC(like);
             let old = SelectObject(dc, bmp);
@@ -732,25 +733,29 @@ impl Viewer {
             self.left = 0;
             self.view = rect(0, 0, w, h);
             fill(dc, &self.view, self.pal.back);
-            if self.mode == ViewMode::Rendered && self.settings.glow {
-                self.paint_glow(dc);
-            }
-            match self.mode {
-                ViewMode::Classic => self.paint_classic(dc),
-                ViewMode::Rendered => self.paint_rendered(dc),
-            }
+            self.paint_document(dc);
             (self.top, self.left, self.view) = (top, left, view);
             SelectObject(dc, old);
             DeleteDC(dc);
             self.cache = Some((bmp, w, h, pad));
         }
-        true
+    }
+
+    /// The glow (Rendered mode) and the text of the current mode.
+    fn paint_document(&self, dc: HDC) {
+        if self.mode == ViewMode::Rendered && self.settings.glow {
+            self.paint_glow(dc);
+        }
+        match self.mode {
+            ViewMode::Classic => self.paint_classic(dc),
+            ViewMode::Rendered => self.paint_rendered(dc),
+        }
     }
 
     /// Copy the visible part of the cached document to `dc`. False: no cache.
     fn blit_cache(&mut self, dc: HDC) -> bool {
-        if self.cache.is_none() && !self.build_cache(dc) {
-            return false;
+        if self.cache.is_none() {
+            self.build_cache(dc);
         }
         let Some((bmp, w, h, pad)) = self.cache else { return false };
         // Screen position of the cached picture's top left corner.
@@ -802,7 +807,7 @@ impl Viewer {
             return;
         }
         // Keep the first visible line.
-        let row = self.top / self.cell().1.max(1);
+        let row = self.top / self.cell().1;
         self.zoom = zoom;
         self.make_fonts();
         self.top = row * self.cell().1;
@@ -863,7 +868,7 @@ impl Viewer {
         self.lines.clear();
         self.links.clear();
         self.cols = 0;
-        if self.error.is_some() || !self.nfo.is_loaded() {
+        if !self.nfo.is_loaded() {
             return;
         }
         let h = self.nfo.grid_height();
@@ -901,9 +906,7 @@ impl Viewer {
         self.extract_content();
         self.top = 0;
         self.left = 0;
-        self.sel_a = Pos::default();
-        self.sel_b = Pos::default();
-        self.sel_mode = SelMode::Stream;
+        self.clear_selection();
         self.last_hit = None;
         self.last_percent = -1;
         self.layout();
@@ -911,9 +914,8 @@ impl Viewer {
     }
 
     fn reload(&mut self) {
-        let mut nfo = NfoData::new();
-        nfo.set_charset(CHARSETS[self.charset].2);
-        self.error = nfo.load_from_file(&self.file).err();
+        let (nfo, r) = load_nfo(&self.file, self.charset);
+        self.error = r.err();
         self.nfo = nfo;
         self.after_load();
     }
@@ -931,7 +933,7 @@ impl Viewer {
     }
 
     /// System scroll bars. Dark: the per-window "DarkMode_Explorer" theme,
-    /// no global hooks (see README, section "Scroll bars").
+    /// no global hooks (see docs/DEVMEMO.md).
     fn apply_scrollbar_theme(&self) {
         let theme = wide(if self.dark { "DarkMode_Explorer" } else { "Explorer" });
         for bar in [self.vbar, self.hbar] {
@@ -1087,18 +1089,7 @@ impl Viewer {
 
     /// URL of the link under a client point.
     fn link_at(&self, x: i32, y: i32) -> Option<String> {
-        if !in_rect(&self.view, x, y) {
-            return None;
-        }
-        let (cw, ch) = self.cell();
-        let m = self.margin();
-        let gy = y + self.top - m;
-        let gx = x - self.origin_x();
-        if gy < 0 || gx < 0 {
-            return None;
-        }
-        let row = (gy / ch) as usize;
-        let col = (gx / cw) as usize;
+        let (row, col) = self.cell_at(x, y)?;
         self.links.iter().find(|l| l.row == row && col >= l.c0 && col < l.c1).map(|l| l.url.clone())
     }
 
@@ -1145,8 +1136,7 @@ impl Viewer {
         }
         self.drop_cache();
         // Keep the first visible line.
-        let (_, ch_old) = self.cell();
-        let row = (self.top / ch_old.max(1)) as i32;
+        let row = self.top / self.cell().1;
         self.mode = mode;
         let (_, ch_new) = self.cell();
         self.top = row * ch_new;
@@ -1155,9 +1145,6 @@ impl Viewer {
     }
 
     fn set_charset(&mut self, index: usize) {
-        if index >= CHARSETS.len() {
-            return;
-        }
         self.charset = index;
         self.reload();
     }
@@ -1194,9 +1181,6 @@ impl Viewer {
     }
 
     fn set_theme(&mut self, id: ThemeId) {
-        if !self.settings.themes.iter().any(|t| t.id == id) {
-            return;
-        }
         self.drop_cache();
         self.settings.theme = id;
         self.pal = self.settings.view_palette(self.dark);
@@ -1235,13 +1219,7 @@ impl Viewer {
                 // Normally a copy from the document cache; a too large
                 // document is drawn here, visible rows only.
                 if !self.blit_cache(mem) {
-                    if self.mode == ViewMode::Rendered && self.settings.glow {
-                        self.paint_glow(mem);
-                    }
-                    match self.mode {
-                        ViewMode::Classic => self.paint_classic(mem),
-                        ViewMode::Rendered => self.paint_rendered(mem),
-                    }
+                    self.paint_document(mem);
                 }
                 self.paint_selection(mem);
             }
@@ -1285,7 +1263,7 @@ impl Viewer {
     /// Selected cells, row by row, as client rectangles.
     fn selection_rects(&self) -> Vec<(usize, RECT)> {
         let (first, last) = self.visible_rows();
-        let (cw, ch) = self.cell();
+        let ch = self.cell().1;
         let mut out = Vec::new();
         let spans = |row: usize, out: &mut Vec<(usize, RECT)>| {
             let y = self.cell_y(row);
@@ -1308,7 +1286,7 @@ impl Viewer {
                         let c1 = if c1 == usize::MAX { len + 1 } else { c1.min(len) };
                         if c1 > c0 {
                             let y = self.cell_y(row);
-                            out.push((row, rect(self.cell_x(c0), y, self.cell_x(c0) + (c1 - c0) as i32 * cw, y + ch)));
+                            out.push((row, rect(self.cell_x(c0), y, self.cell_x(c1), y + ch)));
                         }
                     }
                 }
@@ -1476,7 +1454,7 @@ impl Viewer {
 
         // Rows that can throw glow into the window.
         let (first, last) = self.visible_rows();
-        let extra = (r / ch.max(1) + 1) as usize;
+        let extra = (r / ch + 1) as usize;
         let first = first.saturating_sub(extra);
         let last = last + extra;
         let start = grid.lines.partition_point(|l| l.row < first);
@@ -1539,14 +1517,10 @@ impl Viewer {
     }
 
     fn charset_label(&self) -> String {
-        if self.charset == 0 {
-            if self.error.is_none() && self.nfo.is_loaded() {
-                trf("CharsetAutoDetected", &[self.nfo.get_charset_name()])
-            } else {
-                tr("CharsetAuto")
-            }
+        if self.charset == 0 && self.nfo.is_loaded() {
+            trf("CharsetAutoDetected", &[self.nfo.get_charset_name()])
         } else {
-            tr(CHARSET_KEYS[self.charset])
+            tr(CHARSETS[self.charset].1)
         }
     }
 
@@ -1565,8 +1539,6 @@ impl Viewer {
             }
 
             let old = SelectObject(dc, self.fonts.status);
-            SetTextColor(dc, p.text);
-            self.status_items.clear();
 
             let top = sr.top + 1 + gap;
             let bottom = sr.bottom - gap;
@@ -1576,12 +1548,6 @@ impl Viewer {
             let chev_w = scale(12, self.dpi);
             let dpi = self.dpi;
             let mut item_box = |dc: HDC, r: RECT, item: StatusItem, label: &str, active: bool, chevron: bool| {
-                if active {
-                    fill(dc, &r, p.active_back);
-                } else if hover == Some(item) {
-                    fill(dc, &r, mix(p.back, p.active_back, 140));
-                }
-                let color = if active { p.active_text } else { p.text };
                 let back = if active {
                     p.active_back
                 } else if hover == Some(item) {
@@ -1589,6 +1555,10 @@ impl Viewer {
                 } else {
                     p.back
                 };
+                if back != p.back {
+                    fill(dc, &r, back);
+                }
+                let color = if active { p.active_text } else { p.text };
                 SetTextColor(dc, color);
                 let text_r = if chevron { rect(r.left, r.top, r.right - chev_w, r.bottom) } else { r };
                 draw_text(dc, label, &text_r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
@@ -1644,7 +1614,11 @@ impl Viewer {
     }
 
     fn status_item_at(&self, x: i32, y: i32) -> Option<StatusItem> {
-        self.status_items.iter().find(|(r, _)| in_rect(r, x, y)).map(|(_, i)| *i)
+        self.status_hit(x, y).map(|(_, i)| i)
+    }
+
+    fn status_hit(&self, x: i32, y: i32) -> Option<(RECT, StatusItem)> {
+        self.status_items.iter().find(|(r, _)| in_rect(r, x, y)).copied()
     }
 
     // -----------------------------------------------------------------------
@@ -1746,18 +1720,16 @@ impl Viewer {
     }
 
     fn on_lbutton_down(&mut self, x: i32, y: i32) -> Deferred {
-        if let Some(item) = self.status_item_at(x, y) {
+        if let Some((r, item)) = self.status_hit(x, y) {
             match item {
                 StatusItem::Rendered => self.set_mode(ViewMode::Rendered),
                 StatusItem::Classic => self.set_mode(ViewMode::Classic),
                 StatusItem::Theme => {
-                    let r = self.status_items.iter().find(|(_, i)| *i == item).map(|(r, _)| *r).unwrap();
                     let mut pt = POINT { x: r.left, y: r.top };
                     unsafe { ClientToScreen(self.hwnd, &mut pt) };
                     return Deferred::ThemeMenu(pt.x, pt.y);
                 }
                 StatusItem::Charset => {
-                    let r = self.status_items.iter().find(|(_, i)| *i == item).map(|(r, _)| *r).unwrap();
                     let mut pt = POINT { x: r.right, y: r.top };
                     unsafe { ClientToScreen(self.hwnd, &mut pt) };
                     return Deferred::CharsetMenu(pt.x, pt.y);
@@ -1766,7 +1738,6 @@ impl Viewer {
                     if !self.zoom_popup.is_null() {
                         return Deferred::None;
                     }
-                    let r = self.status_items.iter().find(|(_, i)| *i == item).map(|(r, _)| *r).unwrap();
                     let mut a = POINT { x: r.left, y: r.top };
                     let mut b = POINT { x: r.right, y: r.bottom };
                     unsafe {
@@ -1993,16 +1964,16 @@ fn show_context_menu(hwnd: HWND, x: i32, y: i32, link: Option<String>) {
         // Export submenu.
         let export = CreatePopupMenu();
         let labels = [
-            (CMD_EXPORT_PNG, "ExportPng", true),
-            (CMD_EXPORT_PNG_TRANSPARENT, "ExportPngTransparent", true),
-            (CMD_EXPORT_HTML, "ExportHtml", true),
-            (CMD_EXPORT_HTML_CANVAS, "ExportHtmlCanvas", true),
-            (CMD_EXPORT_PDF, "ExportPdf", true),
-            (CMD_EXPORT_PDF_DIN, "ExportPdfDin", true),
+            (CMD_EXPORT_PNG, "ExportPng"),
+            (CMD_EXPORT_PNG_TRANSPARENT, "ExportPngTransparent"),
+            (CMD_EXPORT_HTML, "ExportHtml"),
+            (CMD_EXPORT_HTML_CANVAS, "ExportHtmlCanvas"),
+            (CMD_EXPORT_PDF, "ExportPdf"),
+            (CMD_EXPORT_PDF_DIN, "ExportPdfDin"),
         ];
-        let texts: Vec<Vec<u16>> = labels.iter().map(|(_, k, _)| menu_text(k, "")).collect();
-        for ((id, _, enabled), text) in labels.iter().zip(&texts) {
-            AppendMenuW(export, MF_STRING | if *enabled { 0 } else { MF_GRAYED }, *id, text.as_ptr());
+        let texts: Vec<Vec<u16>> = labels.iter().map(|(_, k)| menu_text(k, "")).collect();
+        for ((id, _), text) in labels.iter().zip(&texts) {
+            AppendMenuW(export, MF_STRING, *id, text.as_ptr());
         }
         let export_label = menu_text("Export", "");
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
@@ -2031,8 +2002,8 @@ fn show_context_menu(hwnd: HWND, x: i32, y: i32, link: Option<String>) {
             CMD_EXPORT_PNG_TRANSPARENT => export::export_png(hwnd, true),
             CMD_EXPORT_PDF => export::export_pdf(hwnd, false),
             CMD_EXPORT_PDF_DIN => export::export_pdf(hwnd, true),
-            CMD_EXPORT_HTML => export_html(hwnd, false),
-            CMD_EXPORT_HTML_CANVAS => export_html(hwnd, true),
+            CMD_EXPORT_HTML => export::export_html(hwnd, false),
+            CMD_EXPORT_HTML_CANVAS => export::export_html(hwnd, true),
             _ => {}
         }
     }
@@ -2066,72 +2037,18 @@ fn save_file_dialog(hwnd: HWND, filter: &str, def_ext: &str, file_name: &str, di
     Some(PathBuf::from(crate::wide::from_wide(&buf)))
 }
 
-fn message_box(hwnd: HWND, text: &str, error: bool) {
+/// Error message.
+fn message_box(hwnd: HWND, text: &str) {
     let t = wide(text);
     let caption = wide("NFOLister");
-    let icon = if error { MB_ICONEXCLAMATION } else { MB_ICONINFORMATION };
-    unsafe { MessageBoxW(hwnd, t.as_ptr(), caption.as_ptr(), MB_OK | icon) };
+    unsafe { MessageBoxW(hwnd, t.as_ptr(), caption.as_ptr(), MB_OK | MB_ICONEXCLAMATION) };
 }
 
-fn html_color(c: Color) -> infekt_core::nfo_html_exporter::NfoHtmlColor {
-    infekt_core::nfo_html_exporter::NfoHtmlColor::rgb(c as u8, (c >> 8) as u8, (c >> 16) as u8)
-}
+// Theme and charset menus are system popup menus: Total Commander in dark mode
+// switches its process to dark menus, so they follow the TC theme. The plugin
+// does not change the process-wide menu mode itself.
 
-/// HTML export with the colours of the current theme. `canvas`: the canvas
-/// variant (blocks drawn by JavaScript, like the rendered mode).
-fn export_html(hwnd: HWND, canvas: bool) {
-    use infekt_core::nfo_html_exporter::{NfoHtmlExporter, NfoHtmlSettings};
-    let (file_name, dir) = match viewer_of(hwnd) {
-        Some(v) if v.error.is_none() => {
-            let stem = v.file.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "nfo".into());
-            (format!("{stem}.html"), v.file.parent().map(Path::to_path_buf))
-        }
-        _ => return,
-    };
-    // The dialog runs a message loop: no borrow of the viewer while it is open.
-    let filter = format!("{}|*.html;*.htm|", tr("FileHtml"));
-    let Some(path) = save_file_dialog(hwnd, &filter, "html", &file_name, dir.as_deref()) else {
-        return;
-    };
-    let html = {
-        let Some(v) = viewer_of(hwnd) else { return };
-        let s = &v.settings;
-        let p = &v.pal;
-        let settings = NfoHtmlSettings {
-            block_width: s.block_width as usize,
-            block_height: s.block_height as usize,
-            font_size: s.block_height as usize,
-            font_face: s.rendered_font.face.clone(),
-            title: v.file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
-            color_back: html_color(p.back),
-            color_text: html_color(p.text),
-            color_art: html_color(p.block),
-            font_bold: false,
-            shadow_enable: s.glow && p.glow_alpha > 0,
-            shadow_radius: s.glow_radius as usize,
-            shadow_color: html_color(p.glow),
-            hyperlinks_highlight: true,
-            hyperlinks_color: html_color(p.link),
-            hyperlinks_underline: s.link_underline,
-        };
-        let exporter = NfoHtmlExporter::new(&v.nfo, settings);
-        if canvas { exporter.export_canvas_html() } else { exporter.export_html() }
-    };
-    if html.is_empty() {
-        message_box(hwnd, &tr("ErrNothingToExport"), true);
-        return;
-    }
-    if let Err(e) = std::fs::write(&path, html.as_bytes()) {
-        message_box(hwnd, &format!("{}\n{}\n\n{e}", tr("ErrWriteFile"), path.display()), true);
-    }
-}
-
-// Charset menu: the system popup menu. Hypothesis (to check in TC): Total Commander
-// in dark mode switches its process to dark menus, so this menu follows the TC theme.
-// The plugin does not change the process-wide menu mode itself.
-
-/// `x`, `y`: screen point at the right top corner of the status bar item.
-/// Colour theme menu: Default, TC Panels, separator, [ThemeN] themes.
+/// Colour theme menu: Default, TC Panels, separator, [Theme1]…[Theme8] themes.
 /// `x`, `y`: screen point at the left top corner of the status bar item.
 fn show_theme_menu(hwnd: HWND, x: i32, y: i32) {
     const FIRST_ID: usize = 100;
@@ -2149,7 +2066,7 @@ fn show_theme_menu(hwnd: HWND, x: i32, y: i32) {
         }
         let mut separated = false;
         for (i, (id, name)) in items.iter().enumerate() {
-            if matches!(id, ThemeId::Ini(_)) && !separated && i > 0 {
+            if matches!(id, ThemeId::Ini(_)) && !separated {
                 AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
                 separated = true;
             }
@@ -2172,7 +2089,7 @@ fn show_theme_menu(hwnd: HWND, x: i32, y: i32) {
         );
         DestroyMenu(menu);
         let idx = (cmd as usize).wrapping_sub(FIRST_ID);
-        if cmd > 0 && idx < items.len() {
+        if idx < items.len() {
             if let Some(v) = viewer_of(hwnd) {
                 v.set_theme(items[idx].0);
             }
@@ -2180,6 +2097,7 @@ fn show_theme_menu(hwnd: HWND, x: i32, y: i32) {
     }
 }
 
+/// `x`, `y`: screen point at the right top corner of the status bar item.
 fn show_charset_menu(hwnd: HWND, x: i32, y: i32) {
     let current = match viewer_of(hwnd) {
         Some(v) => v.charset,
@@ -2190,7 +2108,7 @@ fn show_charset_menu(hwnd: HWND, x: i32, y: i32) {
         if menu.is_null() {
             return;
         }
-        for (i, key) in CHARSET_KEYS.iter().enumerate() {
+        for (i, (_, key, _)) in CHARSETS.iter().enumerate() {
             let text = wide(&tr(key).replace('&', "&&"));
             AppendMenuW(menu, MF_STRING, i + 1, text.as_ptr());
             if i == 0 {
@@ -2303,7 +2221,7 @@ fn zoom_from_x(l: &ZoomLayout, x: i32) -> i32 {
 }
 
 fn zoom_to_x(l: &ZoomLayout, zoom: i32) -> i32 {
-    l.track.left + (l.track.right - l.track.left) * (clamp_zoom(zoom) - ZOOM_MIN) / (ZOOM_MAX - ZOOM_MIN)
+    l.track.left + (l.track.right - l.track.left) * (zoom - ZOOM_MIN) / (ZOOM_MAX - ZOOM_MIN)
 }
 
 fn paint_zoom_popup(popup: HWND, v: &Viewer, dc: HDC) {

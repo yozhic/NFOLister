@@ -95,7 +95,6 @@ impl IniFile {
     /// the last key of the section, or add the section at the end.
     pub fn set(&mut self, section: &str, key: &str, value: &str) {
         let mut inside = false;
-        let mut section_found = false;
         let mut last_key_line: Option<usize> = None;
         let mut section_line: Option<usize> = None;
         for i in 0..self.lines.len() {
@@ -105,7 +104,6 @@ impl IniFile {
                 }
                 inside = name.eq_ignore_ascii_case(section);
                 if inside {
-                    section_found = true;
                     section_line = Some(i);
                 }
                 continue;
@@ -123,8 +121,8 @@ impl IniFile {
             }
         }
         let new_line = format!("{key}={value}");
-        if section_found {
-            let at = last_key_line.or(section_line).unwrap() + 1;
+        if let Some(sl) = section_line {
+            let at = last_key_line.unwrap_or(sl) + 1;
             self.lines.insert(at, new_line);
         } else {
             if self.lines.last().is_some_and(|l| !l.trim().is_empty()) {

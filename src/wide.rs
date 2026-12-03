@@ -36,6 +36,13 @@ pub unsafe fn from_wide_ptr(p: *const u16) -> String {
     }
 }
 
+/// Bytes in the system ANSI code page to text.
+pub fn ansi_to_string(bytes: &[u8]) -> String {
+    let mut buf = vec![0u16; bytes.len()];
+    let n = unsafe { MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), bytes.len() as i32, buf.as_mut_ptr(), buf.len() as i32) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
 /// Read a NUL-terminated ANSI (system code page) string from a raw pointer.
 ///
 /// # Safety
@@ -49,14 +56,6 @@ pub unsafe fn from_ansi_ptr(p: *const u8) -> String {
         while *p.add(len) != 0 {
             len += 1;
         }
+        ansi_to_string(std::slice::from_raw_parts(p, len))
     }
-    if len == 0 {
-        return String::new();
-    }
-    let mut buf = vec![0u16; len * 2 + 2];
-    let n = unsafe { MultiByteToWideChar(CP_ACP, 0, p, len as i32, buf.as_mut_ptr(), buf.len() as i32) };
-    if n <= 0 {
-        return String::new();
-    }
-    String::from_utf16_lossy(&buf[..n as usize])
 }

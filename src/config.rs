@@ -3,11 +3,11 @@
 //!
 //! NFOLister.ini:
 //!   [Cache]        written by the plugin: Mode, Charset, Zoom
-//!   [Preferences]  edited by hand: UITheme, fonts, block size, glow, links, DebugLog
+//!   [Preferences]  edited by hand: UITheme, Language, fonts, block size, glow, links, DebugLog
 //!   [UIStatusBar]  status bar font and colours
-//!   [Themes]     Current (the selected colour theme)
-//!   [TCPanels]   Show; optional Light*/Dark* colours over the computed ones
-//!   [Theme1]…[Theme8]  user colour themes: Name, Show, Light*/Dark* colours
+//!   [Themes]       Current (the selected colour theme)
+//!   [TCPanels]     Show; optional Light*/Dark* colours over the computed ones
+//!   [Theme1]…[Theme8]  user colour themes: Name, Name-<lng>, Show, Light*/Dark* colours
 
 use infekt_core::nfo_data::NfoCharset;
 
@@ -75,7 +75,7 @@ impl ViewMode {
     }
 }
 
-/// Light or dark user interface ([Main] UITheme).
+/// Light or dark user interface ([Preferences] UITheme).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiTheme {
     /// As in Total Commander: the lcp_darkmode flag from Lister (TC 10+).
@@ -95,17 +95,17 @@ impl UiTheme {
     }
 }
 
-/// Charsets offered in the status bar: ini key, menu label, engine value.
+/// Charsets offered in the status bar: ini key, translation key of the menu label, engine value.
 pub const CHARSETS: &[(&str, &str, NfoCharset)] = &[
-    ("auto", "Auto", NfoCharset::Auto),
-    ("cp437", "CP 437", NfoCharset::Cp437),
-    ("utf-8", "UTF-8", NfoCharset::Utf8),
-    ("utf-16", "UTF-16", NfoCharset::Utf16),
-    ("windows-1252", "Windows-1252", NfoCharset::Windows1252),
-    ("cp437-in-utf8", "CP 437 in UTF-8", NfoCharset::Cp437InUtf8),
-    ("cp437-in-utf16", "CP 437 in UTF-16", NfoCharset::Cp437InUtf16),
-    ("cp437-double", "CP 437 double encoded", NfoCharset::Cp437InCp437),
-    ("cp437-strict", "CP 437 strict", NfoCharset::Cp437Strict),
+    ("auto", "CharsetAuto", NfoCharset::Auto),
+    ("cp437", "CharsetCp437", NfoCharset::Cp437),
+    ("utf-8", "CharsetUtf8", NfoCharset::Utf8),
+    ("utf-16", "CharsetUtf16", NfoCharset::Utf16),
+    ("windows-1252", "CharsetWindows1252", NfoCharset::Windows1252),
+    ("cp437-in-utf8", "CharsetCp437InUtf8", NfoCharset::Cp437InUtf8),
+    ("cp437-in-utf16", "CharsetCp437InUtf16", NfoCharset::Cp437InUtf16),
+    ("cp437-double", "CharsetCp437Double", NfoCharset::Cp437InCp437),
+    ("cp437-strict", "CharsetCp437Strict", NfoCharset::Cp437Strict),
 ];
 
 pub fn charset_index(key: &str) -> Option<usize> {
@@ -123,7 +123,7 @@ pub const fn rgb(r: u8, g: u8, b: u8) -> Color {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
 }
 
-fn channels(c: Color) -> (u8, u8, u8) {
+pub fn channels(c: Color) -> (u8, u8, u8) {
     (c as u8, (c >> 8) as u8, (c >> 16) as u8)
 }
 
@@ -663,8 +663,8 @@ mod tests {
         pairs.iter().map(|(s, k, v)| ((s.to_string(), k.to_string()), v.to_string())).collect()
     }
 
-    fn settings_with(main: &[(&str, &str, &str)], tc: &[(&str, &str, &str)]) -> Settings {
-        let m = ini(main);
+    fn settings_with(keys: &[(&str, &str, &str)], tc: &[(&str, &str, &str)]) -> Settings {
+        let m = ini(keys);
         let t = ini(tc);
         Settings::from_lookup(
             |s, k| m.get(&(s.to_string(), k.to_string())).cloned(),
@@ -672,8 +672,8 @@ mod tests {
         )
     }
 
-    fn settings(main: &[(&str, &str, &str)]) -> Settings {
-        settings_with(main, &[])
+    fn settings(keys: &[(&str, &str, &str)]) -> Settings {
+        settings_with(keys, &[])
     }
 
     #[test]
@@ -690,7 +690,7 @@ mod tests {
     }
 
     #[test]
-    fn main_and_status_bar() {
+    fn cache_prefs_and_status_bar() {
         let s = settings(&[
             ("Cache", "Mode", "Classic"),
             ("Cache", "Charset", "UTF-8"),
@@ -787,8 +787,8 @@ mod tests {
         assert_eq!(s.theme, ThemeId::TcPanels);
     }
 
-    fn tc_panels(main: &[(&str, &str, &str)], tc: &[(&str, &str, &str)]) -> Theme {
-        let s = settings_with(main, tc);
+    fn tc_panels(keys: &[(&str, &str, &str)], tc: &[(&str, &str, &str)]) -> Theme {
+        let s = settings_with(keys, tc);
         s.themes.into_iter().find(|t| t.id == ThemeId::TcPanels).unwrap()
     }
 

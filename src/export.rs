@@ -90,13 +90,7 @@ impl Viewer {
                 let old = SelectObject(dc, bmp);
                 SetBkMode(dc, TRANSPARENT as _);
                 fill(dc, &rect(0, 0, w, h), back);
-                if self.mode == ViewMode::Rendered && self.settings.glow {
-                    self.paint_glow(dc);
-                }
-                match self.mode {
-                    ViewMode::Classic => self.paint_classic(dc),
-                    ViewMode::Rendered => self.paint_rendered(dc),
-                }
+                self.paint_document(dc);
                 GdiFlush();
                 out = Some(std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize).to_vec());
                 SelectObject(dc, old);
@@ -163,7 +157,7 @@ fn write_or_report(hwnd: HWND, path: &Path, data: Result<Vec<u8>, String>) {
         std::fs::write(path, bytes).map_err(|e| format!("{}\n{}\n\n{e}", tr("ErrWriteFile"), path.display()))
     });
     if let Err(e) = result {
-        message_box(hwnd, &e, true);
+        message_box(hwnd, &e);
     }
 }
 
@@ -303,7 +297,7 @@ fn glyph_ids(font: HFONT, chars: &[char]) -> Vec<u16> {
 }
 
 struct TextCollector<'a> {
-    info: &'a mut FontInfo,
+    info: &'a FontInfo,
     font: HFONT,
     layers: Vec<pdf::Layer>,
     seen: std::collections::BTreeMap<u16, char>,
@@ -392,7 +386,7 @@ fn build_pdf(v: &mut Viewer, din: bool) -> Result<Vec<u8>, String> {
     }
 
     let underline = v.settings.link_underline;
-    let mut tc = TextCollector { info: &mut info, font, layers: Vec::new(), seen: Default::default() };
+    let mut tc = TextCollector { info: &info, font, layers: Vec::new(), seen: Default::default() };
     match v.mode {
         ViewMode::Rendered => {
             let (cw, ch) = v.cell();
@@ -464,4 +458,43 @@ fn build_pdf(v: &mut Viewer, din: bool) -> Result<Vec<u8>, String> {
     info.font.to_unicode = seen.into_iter().collect();
     page.font = Some(info.font);
     Ok(pdf::write(&page))
+}
+
+fn html_color(c: Color) -> infekt_core::nfo_html_exporter::NfoHtmlColor {
+    let (r, g, b) = crate::config::channels(c);
+    infekt_core::nfo_html_exporter::NfoHtmlColor::rgb(r, g, b)
+}
+
+/// HTML export with the colours of the current theme. `canvas`: the canvas
+/// variant (blocks drawn by JavaScript, like the rendered mode).
+pub fn export_html(hwnd: HWND, canvas: bool) {
+    use infekt_core::nfo_html_exporter::{NfoHtmlExporter, NfoHtmlSettings};
+    let filter = format!("{}|*.html;*.htm|", tr("FileHtml"));
+    let Some(path) = ask_path(hwnd, &filter, "html") else { return };
+    let html = {
+        let Some(v) = viewer_of(hwnd) else { return };
+        let s = &v.settings;
+        let p = &v.pal;
+        let settings = NfoHtmlSettings {
+            block_width: s.block_width as usize,
+            block_height: s.block_height as usize,
+            font_size: s.block_height as usize,
+            font_face: s.rendered_font.face.clone(),
+            title: v.file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+            color_back: html_color(p.back),
+            color_text: html_color(p.text),
+            color_art: html_color(p.block),
+            font_bold: false,
+            shadow_enable: s.glow && p.glow_alpha > 0,
+            shadow_radius: s.glow_radius as usize,
+            shadow_color: html_color(p.glow),
+            hyperlinks_highlight: true,
+            hyperlinks_color: html_color(p.link),
+            hyperlinks_underline: s.link_underline,
+        };
+        let exporter = NfoHtmlExporter::new(&v.nfo, settings);
+        if canvas { exporter.export_canvas_html() } else { exporter.export_html() }
+    };
+    let data = if html.is_empty() { Err(tr("ErrNothingToExport")) } else { Ok(html.into_bytes()) };
+    write_or_report(hwnd, &path, data);
 }

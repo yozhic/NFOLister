@@ -53,7 +53,6 @@ pub extern "system" fn ListLoadW(parent: HWND, file_to_load: *const u16, show_fl
 #[unsafe(no_mangle)]
 pub extern "system" fn ListLoadNextW(parent: HWND, list_win: HWND, file_to_load: *const u16, show_flags: i32) -> i32 {
     guard(LISTPLUGIN_ERROR, || {
-        let _ = parent;
         let path = PathBuf::from(unsafe { from_wide_ptr(file_to_load) });
         let r = if viewer::load_next(list_win, &path, show_flags) { LISTPLUGIN_OK } else { LISTPLUGIN_ERROR };
         dlog!("ListLoadNextW parent={parent:?} win={list_win:?} file={} flags={show_flags:#x} -> {r}", path.display());

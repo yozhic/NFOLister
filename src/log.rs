@@ -1,4 +1,4 @@
-//! Diagnostic log: [Main] DebugLog=1 writes the calls from Total Commander
+//! Diagnostic log: [Preferences] DebugLog=1 writes the calls from Total Commander
 //! (ListLoadW, ListLoadNextW, ListCloseWindow, …) and the keys that reach the
 //! plugin to %TEMP%\NFOLister.log. Off by default.
 
@@ -15,10 +15,8 @@ pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
+/// Called by `dlog!` after the `enabled()` check.
 pub fn write(msg: std::fmt::Arguments) {
-    if !enabled() {
-        return;
-    }
     let Some(dir) = std::env::var_os("TEMP").or_else(|| std::env::var_os("TMP")) else { return };
     let path = std::path::Path::new(&dir).join("NFOLister.log");
     let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) else { return };

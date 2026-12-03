@@ -49,6 +49,7 @@ impl Mask {
         }
     }
 
+    #[cfg(test)]
     pub fn get(&self, x: usize, y: usize) -> u8 {
         self.data[y * self.width + x]
     }
@@ -60,7 +61,7 @@ fn threads_for(pixels: usize) -> usize {
     if pixels < 256 * 1024 {
         return 1;
     }
-    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 4)
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(4)
 }
 
 /// Rows in parallel: each thread takes a band of whole rows.

@@ -135,7 +135,7 @@ The plugin reads the settings file `NFOLister.ini` from one of two places, in th
 1. The plugin folder.
 2. The folder that contains `wincmd.ini`.
 
-Settings are grouped into sections. To change a setting, type its new value after the `=` sign.  
+The file is encoded in UTF-8, with or without a BOM. Settings are grouped into sections. To change a setting, type its new value after the `=` sign.  
 
 > [!TIP]
 > Default values are shown in bold in the tables below.  

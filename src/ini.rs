@@ -15,13 +15,12 @@ use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
     GetModuleHandleExW,
 };
-use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
 use windows_sys::Win32::System::WindowsProgramming::GetPrivateProfileStringW;
 
 use crate::config::Settings;
 use crate::inifile::{self, IniFile};
 use crate::paths;
-use crate::wide::{from_wide, wide, wide_path};
+use crate::wide::{ansi_to_string, from_wide, wide, wide_path};
 
 pub const PLUGIN_INI_NAME: &str = "NFOLister.ini";
 
@@ -178,20 +177,6 @@ pub fn read_string(file: &Path, section: &str, key: &str) -> Option<String> {
     Some(from_wide(&buf[..n]))
 }
 
-/// Bytes in the system ANSI code page to text (old NFOLister.ini files).
-fn ansi_to_string(bytes: &[u8]) -> String {
-    if bytes.is_empty() {
-        return String::new();
-    }
-    let n = unsafe { MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), bytes.len() as i32, std::ptr::null_mut(), 0) };
-    if n <= 0 {
-        return String::from_utf8_lossy(bytes).into_owned();
-    }
-    let mut buf = vec![0u16; n as usize];
-    unsafe { MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), bytes.len() as i32, buf.as_mut_ptr(), n) };
-    String::from_utf16_lossy(&buf)
-}
-
 /// NFOLister.ini parsed; None if the file can't be read.
 fn read_ini(file: &Path) -> Option<IniFile> {
     let bytes = std::fs::read(file).ok()?;
@@ -219,12 +204,10 @@ fn write_string(file: &Path, section: &str, key: &str, value: &str) -> bool {
 }
 
 /// Settings files for one Lister window.
-#[derive(Clone, Debug, Default)]
 pub struct Store {
-    pub read: Vec<PathBuf>,
-    pub target: Option<PathBuf>,
-    /// Used if writing to `target` fails.
-    fallback: Option<PathBuf>,
+    /// NFOLister.ini files in read order; the write target is first.
+    read: Vec<PathBuf>,
+    target: Option<PathBuf>,
     wincmd: Option<PathBuf>,
 }
 
@@ -234,8 +217,8 @@ impl Store {
         let plugin = plugin_dir().map(|d| d.join(PLUGIN_INI_NAME));
         let side = wincmd.as_ref().and_then(|w| w.parent().map(|d| d.join(PLUGIN_INI_NAME)));
         create_from_sample(plugin.as_deref(), side.as_deref());
-        let (read, target) = paths::plan(plugin, side.clone(), file_exists, file_writable);
-        Store { read, target, fallback: side, wincmd }
+        let (read, target) = paths::plan(plugin, side, file_exists, file_writable);
+        Store { read, target, wincmd }
     }
 
     /// Settings from NFOLister.ini; the theme "TC Panels" from wincmd.ini.
@@ -247,16 +230,12 @@ impl Store {
         )
     }
 
-    /// Write one key. On failure, try the fallback and remember the one that worked.
+    /// Write one key to the write target.
     pub fn set(&mut self, section: &str, key: &str, value: &str) {
-        let candidates: Vec<PathBuf> = self.target.iter().chain(self.fallback.iter()).cloned().collect();
-        for f in candidates {
-            if write_string(&f, section, key, value) {
-                self.target = Some(f.clone());
-                self.read.retain(|x| x != &f);
-                self.read.insert(0, f);
-                return;
-            }
+        let Some(f) = &self.target else { return };
+        // A new file (created by the first write) is read first from now on.
+        if write_string(f, section, key, value) && self.read.first() != Some(f) {
+            self.read.insert(0, f.clone());
         }
     }
 }

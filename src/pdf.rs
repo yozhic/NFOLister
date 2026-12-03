@@ -199,7 +199,7 @@ pub fn write(page: &Page) -> Vec<u8> {
             ))
         });
         let rgb = img.rgb.clone().unwrap_or_else(|| {
-            let (r, g, b) = (img.color as u8, (img.color >> 8) as u8, (img.color >> 16) as u8);
+            let (r, g, b) = crate::config::channels(img.color);
             [r, g, b].repeat(n)
         });
         let dict = format!(
@@ -214,14 +214,7 @@ pub fn write(page: &Page) -> Vec<u8> {
     // Font.
     let font_id = page.font.as_ref().map(|f| {
         let name = pdf_name(&f.name);
-        let file = {
-            let z = deflate(&f.data);
-            let mut body = format!("<< /Length1 {} /Filter /FlateDecode /Length {} >>\nstream\n", f.data.len(), z.len())
-                .into_bytes();
-            body.extend_from_slice(&z);
-            body.extend_from_slice(b"\nendstream");
-            w.add(body)
-        };
+        let file = w.add(Writer::stream(&format!("/Length1 {}", f.data.len()), &f.data));
         let flags = 32 | if f.fixed_pitch { 1 } else { 0 };
         let desc = w.add(
             format!(
