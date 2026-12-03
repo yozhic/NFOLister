@@ -1,0 +1,93 @@
+﻿; NFOLister interface language file (UTF-8).
+; Use: copy this file to langs\<code>.lng (three letters, e.g. deu.lng),
+; write the translations after "=" and set [Preferences] Language=<code>
+; in NFOLister.ini. Lines starting with ";" are comments.
+; An empty or missing text uses the built-in English.
+; %1, %2 = values inserted by the plugin. \n = line break.
+;
+; Language: English
+; Author:
+
+; --- Status bar ---
+; Rendered
+Rendered=Rendered
+; Classic
+Classic=Classic
+; Theme: %1
+Theme=Theme: %1
+
+; --- Themes ---
+; Default
+ThemeDefault=Default
+; TC Panels
+ThemeTCPanels=TC Panels
+
+; --- Charsets ---
+; Auto
+CharsetAuto=Auto
+; Auto: %1
+CharsetAutoDetected=Auto: %1
+; CP 437
+CharsetCp437=CP 437
+; UTF-8
+CharsetUtf8=UTF-8
+; UTF-16
+CharsetUtf16=UTF-16
+; Windows-1252
+CharsetWindows1252=Windows-1252
+; CP 437 in UTF-8
+CharsetCp437InUtf8=CP 437 in UTF-8
+; CP 437 in UTF-16
+CharsetCp437InUtf16=CP 437 in UTF-16
+; CP 437 double encoded
+CharsetCp437Double=CP 437 double encoded
+; CP 437 strict
+CharsetCp437Strict=CP 437 strict
+
+; --- Context menu ---
+; Copy
+Copy=Copy
+; Select All Text
+SelectAllText=Select All Text
+; Select All
+SelectAll=Select All
+; Copy shortcut
+CopyShortcut=Copy shortcut
+; Export
+Export=Export
+; As PNG...
+ExportPng=As PNG...
+; As PNG (transparent)...
+ExportPngTransparent=As PNG (transparent)...
+; As HTML...
+ExportHtml=As HTML...
+; As HTML (Canvas)...
+ExportHtmlCanvas=As HTML (Canvas)...
+; As PDF...
+ExportPdf=As PDF...
+; As PDF (DIN size)...
+ExportPdfDin=As PDF (DIN size)...
+
+; --- Save dialog ---
+; HTML File
+FileHtml=HTML File
+; PNG File
+FilePng=PNG File
+; PDF File
+FilePdf=PDF File
+
+; --- Messages ---
+; Choose another charset in the status bar.
+ErrChooseCharset=Choose another charset in the status bar.
+; Nothing to export.
+ErrNothingToExport=Nothing to export.
+; Unable to write the file:
+ErrWriteFile=Unable to write the file:
+; Not enough memory to draw the picture.
+ErrNoMemory=Not enough memory to draw the picture.
+; The picture is too large to export (%1 × %2 pixels).
+ErrTooLargePng=The picture is too large to export (%1 × %2 pixels).
+; The picture is larger than DIN 2A0.
+ErrLargerThanDin=The picture is larger than DIN 2A0.
+; The picture is too large for one PDF page (%1 × %2 pt).
+ErrTooLargePdf=The picture is too large for one PDF page (%1 × %2 pt).

@@ -34,6 +34,7 @@ jobs:
           Copy-Item target\x86_64-pc-windows-msvc\release\nfolister.dll dist\NFOLister.wlx64
           Copy-Item target\i686-pc-windows-msvc\release\nfolister.dll dist\NFOLister.wlx
           Copy-Item pluginst.inf, NFOLister.sample.ini dist\
+          Copy-Item -Recurse langs dist\
           Copy-Item LICENSE.txt, README.md, docs\README_RU.md, docs\DEVMEMO.md dist\docs\
           # In the package both READMEs are in docs\: fix the links between them.
           $utf8 = New-Object System.Text.UTF8Encoding($false)

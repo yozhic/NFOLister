@@ -3,9 +3,11 @@
 
 pub mod config;
 pub mod glow;
+pub mod i18n;
 pub mod paths;
 pub mod pdf;
 pub mod png;
+pub mod shapes;
 pub mod textops;
 
 #[cfg(windows)]

@@ -23,6 +23,7 @@ use crate::config::{
     ThemeId, UiTheme, ViewMode, ViewPalette, ZOOM_DEFAULT, ZOOM_FINE, ZOOM_MAX,
     ZOOM_MIN, clamp_zoom, mix, zoom_step_down, zoom_step_up,
 };
+use crate::i18n::{CHARSET_KEYS, tr, trf};
 use crate::keyhook;
 use crate::glow::Mask;
 use crate::ini::{self, Store};
@@ -242,22 +243,13 @@ fn text_width(dc: HDC, s: &str) -> i32 {
     sz.cx
 }
 
-/// Down chevron (⌄) centred at (cx, cy): two strokes, symmetric.
-fn draw_chevron(dc: HDC, cx: i32, cy: i32, dpi: i32, color: u32) {
-    let half = scale(4, dpi).max(3);
-    let h = half / 2 + 1;
-    let width = ((dpi * 3 / 2 + 48) / 96).max(1);
-    let pts = [
-        POINT { x: cx - half, y: cy - h + 1 },
-        POINT { x: cx, y: cy + h },
-        POINT { x: cx + half, y: cy - h + 1 },
-    ];
-    unsafe {
-        let pen = CreatePen(PS_SOLID, width, color);
-        let old = SelectObject(dc, pen);
-        Polyline(dc, pts.as_ptr(), pts.len() as i32);
-        SelectObject(dc, old);
-        DeleteObject(pen);
+/// Down chevron (⌄) centred at (cx, cy): right angle, anti-aliased by hand
+/// (each pixel = mix of `back` and `color` by its coverage).
+fn draw_chevron(dc: HDC, cx: i32, cy: i32, dpi: i32, color: u32, back: u32) {
+    let half = (4.5 * dpi as f32 / 96.0).max(3.0);
+    let stroke = (0.5 * dpi as f32 / 96.0).max(0.5);
+    for (x, y, cov) in crate::shapes::chevron(cx, cy, half, stroke) {
+        unsafe { SetPixelV(dc, x, y, mix(back, color, cov as u32)) };
     }
 }
 
@@ -355,6 +347,15 @@ fn delete_brushes(brushes: [HBRUSH; 4]) {
     }
 }
 
+/// Menu and status bar name of a colour theme: built-in names are translated.
+fn theme_name(t: &crate::config::Theme) -> String {
+    match t.id {
+        ThemeId::Default => tr("ThemeDefault"),
+        ThemeId::TcPanels => tr("ThemeTCPanels"),
+        ThemeId::Ini(_) => t.name.clone(),
+    }
+}
+
 fn safe_url(url: &str) -> bool {
     let u = url.to_ascii_lowercase();
     ["http://", "https://", "ftp://", "mailto:"].iter().any(|p| u.starts_with(p))
@@ -413,6 +414,7 @@ pub fn create(parent: HWND, path: &Path, show_flags: i32) -> Option<HWND> {
     let store = Store::locate();
     let settings = store.load();
     crate::log::set_enabled(settings.debug_log);
+    ini::load_language(&settings.language);
 
     let mut nfo = NfoData::new();
     nfo.set_charset(CHARSETS[settings.charset].2);
@@ -1224,7 +1226,7 @@ impl Viewer {
                 let r = rect(m, m, self.view.right - m, self.view.bottom - m);
                 draw_text(
                     mem,
-                    &format!("{err}\n\nChoose another charset in the status bar."),
+                    &format!("{err}\n\n{}", tr("ErrChooseCharset")),
                     &r,
                     DT_LEFT | DT_WORDBREAK,
                 );
@@ -1539,12 +1541,12 @@ impl Viewer {
     fn charset_label(&self) -> String {
         if self.charset == 0 {
             if self.error.is_none() && self.nfo.is_loaded() {
-                format!("Auto: {}", self.nfo.get_charset_name())
+                trf("CharsetAutoDetected", &[self.nfo.get_charset_name()])
             } else {
-                "Auto".to_string()
+                tr("CharsetAuto")
             }
         } else {
-            CHARSETS[self.charset].1.to_string()
+            tr(CHARSET_KEYS[self.charset])
         }
     }
 
@@ -1580,13 +1582,20 @@ impl Viewer {
                     fill(dc, &r, mix(p.back, p.active_back, 140));
                 }
                 let color = if active { p.active_text } else { p.text };
+                let back = if active {
+                    p.active_back
+                } else if hover == Some(item) {
+                    mix(p.back, p.active_back, 140)
+                } else {
+                    p.back
+                };
                 SetTextColor(dc, color);
                 let text_r = if chevron { rect(r.left, r.top, r.right - chev_w, r.bottom) } else { r };
                 draw_text(dc, label, &text_r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                 if chevron {
                     // Text ends at right − chev_w − pad; chevron after pad / 2, then pad to the edge.
                     let half = scale(4, dpi).max(3);
-                    draw_chevron(dc, r.right - chev_w - pad / 2 + half, (r.top + r.bottom) / 2, dpi, color);
+                    draw_chevron(dc, r.right - chev_w - pad / 2 + half, (r.top + r.bottom) / 2 - 1, dpi, color, back);
                 }
                 items.push((r, item));
             };
@@ -1594,11 +1603,11 @@ impl Viewer {
             // Left: view mode.
             let mut x = sr.left + gap;
             for (item, label, active) in [
-                (StatusItem::Rendered, "Rendered", self.mode == ViewMode::Rendered),
-                (StatusItem::Classic, "Classic", self.mode == ViewMode::Classic),
+                (StatusItem::Rendered, tr("Rendered"), self.mode == ViewMode::Rendered),
+                (StatusItem::Classic, tr("Classic"), self.mode == ViewMode::Classic),
             ] {
-                let w = text_width(dc, label) + pad * 2;
-                item_box(dc, rect(x, top, x + w, bottom), item, label, active, false);
+                let w = text_width(dc, &label) + pad * 2;
+                item_box(dc, rect(x, top, x + w, bottom), item, &label, active, false);
                 x += w + gap;
             }
 
@@ -1606,7 +1615,7 @@ impl Viewer {
             x += pad / 2;
             fill(dc, &rect(x, top + gap * 2, x + 1, bottom - gap * 2), p.border);
             x += pad / 2 + gap;
-            let tl = format!("Theme: {}", self.settings.current_theme().name);
+            let tl = trf("Theme", &[&theme_name(self.settings.current_theme())]);
             let tw = text_width(dc, &tl) + pad * 2 + chev_w;
             item_box(dc, rect(x, top, x + tw, bottom), StatusItem::Theme, &tl, false, true);
             x += tw + gap;
@@ -1966,10 +1975,14 @@ fn show_context_menu(hwnd: HWND, x: i32, y: i32, link: Option<String>) {
         if menu.is_null() {
             return;
         }
-        let copy = wide("Copy\tCtrl+C");
-        let all_text = wide("Select All Text\tCtrl+A");
-        let all = wide("Select All\tCtrl+Shift+A");
-        let copy_link = wide("Copy shortcut");
+        let menu_text = |key: &str, keys: &str| {
+            let t = tr(key).replace('&', "&&");
+            wide(&if keys.is_empty() { t } else { format!("{t}\t{keys}") })
+        };
+        let copy = menu_text("Copy", "Ctrl+C");
+        let all_text = menu_text("SelectAllText", "Ctrl+A");
+        let all = menu_text("SelectAll", "Ctrl+Shift+A");
+        let copy_link = menu_text("CopyShortcut", "");
         AppendMenuW(menu, MF_STRING | if has_selection { 0 } else { MF_GRAYED }, CMD_COPY, copy.as_ptr());
         AppendMenuW(menu, MF_STRING, CMD_SELECT_ALL_TEXT, all_text.as_ptr());
         AppendMenuW(menu, MF_STRING, CMD_SELECT_ALL, all.as_ptr());
@@ -1980,18 +1993,18 @@ fn show_context_menu(hwnd: HWND, x: i32, y: i32, link: Option<String>) {
         // Export submenu.
         let export = CreatePopupMenu();
         let labels = [
-            (CMD_EXPORT_PNG, "As PNG...", true),
-            (CMD_EXPORT_PNG_TRANSPARENT, "As PNG (transparent)...", true),
-            (CMD_EXPORT_HTML, "As HTML...", true),
-            (CMD_EXPORT_HTML_CANVAS, "As HTML (Canvas)...", true),
-            (CMD_EXPORT_PDF, "As PDF...", true),
-            (CMD_EXPORT_PDF_DIN, "As PDF (DIN size)...", true),
+            (CMD_EXPORT_PNG, "ExportPng", true),
+            (CMD_EXPORT_PNG_TRANSPARENT, "ExportPngTransparent", true),
+            (CMD_EXPORT_HTML, "ExportHtml", true),
+            (CMD_EXPORT_HTML_CANVAS, "ExportHtmlCanvas", true),
+            (CMD_EXPORT_PDF, "ExportPdf", true),
+            (CMD_EXPORT_PDF_DIN, "ExportPdfDin", true),
         ];
-        let texts: Vec<Vec<u16>> = labels.iter().map(|(_, l, _)| wide(l)).collect();
+        let texts: Vec<Vec<u16>> = labels.iter().map(|(_, k, _)| menu_text(k, "")).collect();
         for ((id, _, enabled), text) in labels.iter().zip(&texts) {
             AppendMenuW(export, MF_STRING | if *enabled { 0 } else { MF_GRAYED }, *id, text.as_ptr());
         }
-        let export_label = wide("Export");
+        let export_label = menu_text("Export", "");
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         AppendMenuW(menu, MF_POPUP, export as usize, export_label.as_ptr());
         let cmd = TrackPopupMenu(
@@ -2076,7 +2089,8 @@ fn export_html(hwnd: HWND, canvas: bool) {
         _ => return,
     };
     // The dialog runs a message loop: no borrow of the viewer while it is open.
-    let Some(path) = save_file_dialog(hwnd, "HTML File|*.html;*.htm|", "html", &file_name, dir.as_deref()) else {
+    let filter = format!("{}|*.html;*.htm|", tr("FileHtml"));
+    let Some(path) = save_file_dialog(hwnd, &filter, "html", &file_name, dir.as_deref()) else {
         return;
     };
     let html = {
@@ -2104,11 +2118,11 @@ fn export_html(hwnd: HWND, canvas: bool) {
         if canvas { exporter.export_canvas_html() } else { exporter.export_html() }
     };
     if html.is_empty() {
-        message_box(hwnd, "Nothing to export.", true);
+        message_box(hwnd, &tr("ErrNothingToExport"), true);
         return;
     }
     if let Err(e) = std::fs::write(&path, html.as_bytes()) {
-        message_box(hwnd, &format!("Unable to write the file:\n{}\n\n{e}", path.display()), true);
+        message_box(hwnd, &format!("{}\n{}\n\n{e}", tr("ErrWriteFile"), path.display()), true);
     }
 }
 
@@ -2123,7 +2137,7 @@ fn show_theme_menu(hwnd: HWND, x: i32, y: i32) {
     const FIRST_ID: usize = 100;
     let (items, current) = match viewer_of(hwnd) {
         Some(v) => (
-            v.settings.themes.iter().map(|t| (t.id, t.name.clone())).collect::<Vec<_>>(),
+            v.settings.themes.iter().map(|t| (t.id, theme_name(t))).collect::<Vec<_>>(),
             v.settings.theme,
         ),
         None => return,
@@ -2176,8 +2190,8 @@ fn show_charset_menu(hwnd: HWND, x: i32, y: i32) {
         if menu.is_null() {
             return;
         }
-        for (i, (_, label, _)) in CHARSETS.iter().enumerate() {
-            let text = wide(label);
+        for (i, key) in CHARSET_KEYS.iter().enumerate() {
+            let text = wide(&tr(key).replace('&', "&&"));
             AppendMenuW(menu, MF_STRING, i + 1, text.as_ptr());
             if i == 0 {
                 AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());

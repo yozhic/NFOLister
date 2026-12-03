@@ -113,12 +113,12 @@ impl Viewer {
     fn render_rgba(&mut self, transparent: bool) -> Result<(u32, u32, Vec<u8>), String> {
         let (w, h) = (self.view_w(), self.view_h());
         if w <= 0 || h <= 0 {
-            return Err("Nothing to export.".into());
+            return Err(tr("ErrNothingToExport"));
         }
         if w > MAX_SIDE || h > MAX_SIDE || w as i64 * h as i64 > MAX_PIXELS {
-            return Err(format!("The picture is too large to export ({w} × {h} pixels)."));
+            return Err(trf("ErrTooLargePng", &[&w.to_string(), &h.to_string()]));
         }
-        let fail = || "Not enough memory to draw the picture.".to_string();
+        let fail = || tr("ErrNoMemory");
         let mut rgba = Vec::with_capacity((w * h * 4) as usize);
         if !transparent {
             let bgra = self.render_bgra(self.pal.back).ok_or_else(fail)?;
@@ -160,7 +160,7 @@ fn ask_path(hwnd: HWND, filter: &str, ext: &str) -> Option<PathBuf> {
 
 fn write_or_report(hwnd: HWND, path: &Path, data: Result<Vec<u8>, String>) {
     let result = data.and_then(|bytes| {
-        std::fs::write(path, bytes).map_err(|e| format!("Unable to write the file:\n{}\n\n{e}", path.display()))
+        std::fs::write(path, bytes).map_err(|e| format!("{}\n{}\n\n{e}", tr("ErrWriteFile"), path.display()))
     });
     if let Err(e) = result {
         message_box(hwnd, &e, true);
@@ -168,7 +168,7 @@ fn write_or_report(hwnd: HWND, path: &Path, data: Result<Vec<u8>, String>) {
 }
 
 pub fn export_png(hwnd: HWND, transparent: bool) {
-    let Some(path) = ask_path(hwnd, "PNG File|*.png|", "png") else { return };
+    let Some(path) = ask_path(hwnd, &format!("{}|*.png|", tr("FilePng")), "png") else { return };
     let data = {
         let Some(v) = viewer_of(hwnd) else { return };
         wait_cursor();
@@ -181,7 +181,7 @@ pub fn export_png(hwnd: HWND, transparent: bool) {
 }
 
 pub fn export_pdf(hwnd: HWND, din: bool) {
-    let Some(path) = ask_path(hwnd, "PDF File|*.pdf|", "pdf") else { return };
+    let Some(path) = ask_path(hwnd, &format!("{}|*.pdf|", tr("FilePdf")), "pdf") else { return };
     let data = {
         let Some(v) = viewer_of(hwnd) else { return };
         wait_cursor();
@@ -341,15 +341,15 @@ impl TextCollector<'_> {
 fn build_pdf(v: &mut Viewer, din: bool) -> Result<Vec<u8>, String> {
     let (w, h) = (v.view_w() as f32, v.view_h() as f32);
     if w <= 0.0 || h <= 0.0 {
-        return Err("Nothing to export.".into());
+        return Err(tr("ErrNothingToExport"));
     }
     let (pw, ph) = if din {
-        pdf::din_page(w, h).ok_or("The picture is larger than DIN 2A0.")?
+        pdf::din_page(w, h).ok_or_else(|| tr("ErrLargerThanDin"))?
     } else {
         (w + pdf::PAGE_PADDING, h + pdf::PAGE_PADDING)
     };
     if pw > pdf::MAX_PAGE_SIDE || ph > pdf::MAX_PAGE_SIDE {
-        return Err(format!("The picture is too large for one PDF page ({} × {} pt).", w as i32, h as i32));
+        return Err(trf("ErrTooLargePdf", &[&(w as i32).to_string(), &(h as i32).to_string()]));
     }
     let (ox, oy) = ((pw - w) / 2.0, (ph - h) / 2.0);
     let p = v.pal;
@@ -396,7 +396,7 @@ fn build_pdf(v: &mut Viewer, din: bool) -> Result<Vec<u8>, String> {
     match v.mode {
         ViewMode::Rendered => {
             let (cw, ch) = v.cell();
-            let grid = v.nfo.get_renderer_grid().ok_or("Nothing to export.")?;
+            let grid = v.nfo.get_renderer_grid().ok_or_else(|| tr("ErrNothingToExport"))?;
             // Blocks, with runs of equal rectangles merged.
             let mut last: Option<(f32, f32, f32, f32, Color)> = None;
             let flush = |r: Option<(f32, f32, f32, f32, Color)>, layers: &mut Vec<pdf::Layer>| {

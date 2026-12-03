@@ -1,0 +1,91 @@
+﻿; NFOLister interface language file (UTF-8).
+; Russian. Set [Preferences] Language=rus in NFOLister.ini. Lines starting with ";" are comments.
+; An empty or missing text uses the built-in English.
+; %1, %2 = values inserted by the plugin. \n = line break.
+;
+; Language: Русский
+; Author:
+
+; --- Status bar ---
+; Rendered
+Rendered=Визуализация
+; Classic
+Classic=Обычная
+; Theme: %1
+Theme=Тема: %1
+
+; --- Themes ---
+; Default
+ThemeDefault=Стандартная
+; TC Panels
+ThemeTCPanels=Панели TC
+
+; --- Charsets ---
+; Auto
+CharsetAuto=Авто
+; Auto: %1
+CharsetAutoDetected=Авто: %1
+; CP 437
+CharsetCp437=CP437
+; UTF-8
+CharsetUtf8=UTF-8
+; UTF-16
+CharsetUtf16=UTF-16
+; Windows-1252
+CharsetWindows1252=Windows-1252
+; CP 437 in UTF-8
+CharsetCp437InUtf8=CP437 в UTF-8
+; CP 437 in UTF-16
+CharsetCp437InUtf16=CP437 в UTF-16
+; CP 437 double encoded
+CharsetCp437Double=CP437 двойной код
+; CP 437 strict
+CharsetCp437Strict=CP437 строгая
+
+; --- Context menu ---
+; Copy
+Copy=Копировать
+; Select All Text
+SelectAllText=Выделить текст
+; Select All
+SelectAll=Выделить всё
+; Copy shortcut
+CopyShortcut=Копировать ссылку
+; Export
+Export=Экспорт
+; As PNG...
+ExportPng=в PNG...
+; As PNG (transparent)...
+ExportPngTransparent=в PNG (прозрачный фон)...
+; As HTML...
+ExportHtml=в HMTL...
+; As HTML (Canvas)...
+ExportHtmlCanvas=в HMTL (холст)...
+; As PDF...
+ExportPdf=в PDF...
+; As PDF (DIN size)...
+ExportPdfDin=в PDF (размер DIN)...
+
+; --- Save dialog ---
+; HTML File
+FileHtml=файл HMTL
+; PNG File
+FilePng=файл PNG
+; PDF File
+FilePdf=файл PDF
+
+; --- Messages ---
+; Choose another charset in the status bar.
+ErrChooseCharset=Выберите другую кодировку в статусной строке
+; Nothing to export.
+ErrNothingToExport=Экспортировать нечего
+; Unable to write the file:
+ErrWriteFile=Файл недоступен для записи:
+; Not enough memory to draw the picture.
+ErrNoMemory=Мало памяти для отрисовки картинки
+; The picture is too large to export (%1 × %2 pixels).
+ErrTooLargePng=Для экспорта картинка велика (%1 × %2 px)
+; The picture is larger than DIN 2A0.
+ErrLargerThanDin=Картинка превышает размер DIN 2A0
+; The picture is too large for one PDF page (%1 × %2 pt).
+ErrTooLargePdf=Картинка превышает размер одной страницы PDF (%1 × %2 pt)

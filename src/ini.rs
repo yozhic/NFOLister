@@ -47,6 +47,23 @@ pub fn module_handle() -> windows_sys::Win32::Foundation::HMODULE {
     h
 }
 
+/// Load the interface language (`code` = three letters; "eng" = built-in).
+pub fn load_language(code: &str) {
+    let map = if code == "eng" {
+        None
+    } else {
+        let path = plugin_dir().map(|d| d.join("langs").join(format!("{code}.lng")));
+        match path.as_ref().and_then(|p| std::fs::read(p).ok()) {
+            Some(bytes) => Some(crate::i18n::parse(&String::from_utf8_lossy(&bytes))),
+            None => {
+                dlog!("language file not found: {:?}", path);
+                None
+            }
+        }
+    };
+    crate::i18n::set(map);
+}
+
 fn plugin_dir() -> Option<PathBuf> {
     let mut buf = vec![0u16; 1024];
     let n = unsafe { GetModuleFileNameW(module_handle(), buf.as_mut_ptr(), buf.len() as u32) } as usize;

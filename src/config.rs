@@ -486,6 +486,8 @@ pub struct Settings {
     pub link_underline: bool,
     /// [Preferences] DebugLog=1: write %TEMP%\NFOLister.log.
     pub debug_log: bool,
+    /// [Preferences] Language: three letters (langs\<code>.lng); "eng" = built-in English.
+    pub language: String,
 
     pub status_font: FontSpec,
     pub status_light: StatusPalette,
@@ -518,6 +520,7 @@ impl Default for Settings {
             zoom: ZOOM_DEFAULT,
             link_underline: true,
             debug_log: false,
+            language: "eng".into(),
             status_font: FontSpec { face: "Segoe UI".into(), size: 9 },
             status_light: StatusPalette::LIGHT,
             status_dark: StatusPalette::DARK,
@@ -582,6 +585,9 @@ impl Settings {
         }
         if let Some(v) = int(SEC_PREFS, "DebugLog", 0, 1) {
             s.debug_log = v == 1;
+        }
+        if let Some(code) = get(SEC_PREFS, "Language").and_then(|v| crate::i18n::valid_code(&v)) {
+            s.language = code;
         }
 
         // [UIStatusBar]
@@ -691,6 +697,7 @@ mod tests {
             ("Preferences", "Glow", "0"),
             ("Preferences", "GlowRadius", "20"),
             ("Preferences", "LinkUnderline", "0"),
+            ("Preferences", "Language", "RUS"),
             ("Cache", "Zoom", "120"),
             ("UIStatusBar", "Font", "Tahoma"),
             ("UIStatusBar", "FontSize", "11"),
@@ -708,6 +715,8 @@ mod tests {
         assert!(!s.glow);
         assert_eq!(s.glow_radius, 20);
         assert!(!s.link_underline);
+        assert_eq!(s.language, "rus");
+        assert_eq!(settings(&[("Preferences", "Language", "..\\x")]).language, "eng");
         assert_eq!(s.zoom, 120);
         assert_eq!(s.status_font, FontSpec { face: "Tahoma".into(), size: 11 });
         assert_eq!(s.status_light.active_text, rgb(0x44, 0x44, 0x44));
