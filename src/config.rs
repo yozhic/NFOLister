@@ -612,7 +612,7 @@ impl Settings {
             let show = match int(&sec, "Show", 0, 1) {
                 Some(v) => v == 1,
                 // No Show key: shown if the section has a name.
-                None => get(&sec, "Name").is_some(),
+                None => get(&sec, "Name").is_some() || get(&sec, &format!("Name-{}", s.language)).is_some(),
             };
             if !show {
                 continue;
@@ -622,7 +622,12 @@ impl Settings {
             let mut dark = ViewPalette::DARK;
             light.read("Light", &g);
             dark.read("Dark", &g);
-            let name = g("Name").map(|v| v.trim().to_string()).unwrap_or_else(|| format!("Theme {n}"));
+            // Name-<lng> (e.g. Name-rus for Language=rus) wins over Name; English: Name only.
+            let localized = (s.language != "eng").then(|| g(&format!("Name-{}", s.language))).flatten();
+            let name = localized
+                .or_else(|| g("Name"))
+                .map(|v| v.trim().to_string())
+                .unwrap_or_else(|| format!("Theme {n}"));
             s.themes.push(Theme { id: ThemeId::Ini(n), name, light, dark });
         }
         if let Some(id) = get(SEC_THEMES, KEY_CURRENT_THEME).and_then(|v| ThemeId::parse(&v)) {
@@ -749,6 +754,27 @@ mod tests {
         assert_eq!(dos.light.text, ViewPalette::LIGHT.text);
         assert_eq!(dos.dark.text, ViewPalette::DARK.text);
         assert_eq!((dos.dark.glow, dos.dark.glow_alpha), (rgb(1, 2, 3), 0x80));
+    }
+
+    #[test]
+    fn localized_theme_names() {
+        let ini = [
+            ("Theme1", "Name", "Cyberdisco"),
+            ("Theme1", "Name-rus", "Кибердиско"),
+            ("Theme1", "Show", "1"),
+            ("Theme2", "Name", "CRT"),
+            ("Theme2", "Show", "1"),
+        ];
+        let names = |lang: &str| {
+            let mut v = ini.to_vec();
+            v.push(("Preferences", "Language", lang));
+            settings(&v).themes.iter().map(|t| t.name.clone()).collect::<Vec<_>>()
+        };
+        // Name-rus for Language=rus; no Name-deu: Name; English and empty: Name.
+        assert_eq!(names("rus")[2..], ["Кибердиско", "CRT"]);
+        assert_eq!(names("deu")[2..], ["Cyberdisco", "CRT"]);
+        assert_eq!(names("eng")[2..], ["Cyberdisco", "CRT"]);
+        assert_eq!(names("")[2..], ["Cyberdisco", "CRT"]);
     }
 
     #[test]

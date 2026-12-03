@@ -1595,7 +1595,7 @@ impl Viewer {
                 if chevron {
                     // Text ends at right − chev_w − pad; chevron after pad / 2, then pad to the edge.
                     let half = scale(4, dpi).max(3);
-                    draw_chevron(dc, r.right - chev_w - pad / 2 + half, (r.top + r.bottom) / 2 - 1, dpi, color, back);
+                    draw_chevron(dc, r.right - chev_w - pad / 2 + half, (r.top + r.bottom) / 2, dpi, color, back);
                 }
                 items.push((r, item));
             };

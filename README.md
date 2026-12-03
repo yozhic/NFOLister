@@ -19,6 +19,7 @@ Code written with Claude Opus 5.5 \<noreply@anthropic.com\>.
 - [Installation](#installation)
 - [Keyboard shortcuts](#keyboard-shortcuts)
 - [Settings](#settings)
+- [Interface languages](#interface-languages)
 - [License](#license)
 - [Acknowledgements](#acknowledgements)
 
@@ -29,10 +30,12 @@ The plugin detects the file encoding automatically. It supports CP 437, UTF-8, U
 You can set the colors of interface elements and ASCII art separately for light and dark mode.  
 
 ASCII art has two display modes:
-- **Rendered** — block characters are drawn as shapes, with an optional glow;
+- **Rendered** — block characters are drawn as shapes, with a glow effect (halos);
 - **Classic** — block characters use the font's own glyphs.
 
-The plugin opens with <kbd>F3</kbd> or <kbd>Ctrl+Q</kbd> (Quick View). Lister shortcuts keep working in both cases. The plugin takes over only its own keys (see [Keyboard shortcuts](#keyboard-shortcuts)), and only while its window has the focus. In the plugin window you can use:  
+The plugin opens with <kbd>F3</kbd> or <kbd>Ctrl+Q</kbd> (Quick View). Keys used by Lister keep running Lister commands. The plugin handles only its own shortcuts, listed [below](#keyboard-shortcuts), and only while its window has the focus.
+
+In the plugin window you can use:  
 - in the status bar:  
   - switch the display mode;
   - choose a display theme;
@@ -48,6 +51,8 @@ ASCII art uses color themes. There are 10 in total: 2 built-in and 8 user themes
 2. **TC Panels** — can be turned off and its values can be edited. Its name cannot be changed and it cannot be deleted. Its colors come from `wincmd.ini`.
 
 The three pre-configured user themes are **DOS**, **CRT** and **Cyberdisco**. You can set up the other five user themes yourself. See [how](#sections-theme1-theme8).
+
+The interface language is set in the [settings](#section-preferences). You can edit the included translation or [add a new one](#interface-languages).
 
 ## Installation
 
@@ -162,6 +167,14 @@ The main plugin settings.
                 <li><tt>light</tt> — always light;</li>
                 <li><tt>dark</tt> — always dark.</li>
             </ul></td>
+    </tr>
+    <tr>
+        <td><tt>Language</tt></td>
+        <td><b><tt>eng</tt></b><br>
+            <nobr><em>language code</em></nobr></td>
+        <td>— the interface language.<br>
+            The <em>language code</em> is three Latin letters. It must match the name of a translation file in the <tt>langs</tt> folder next to the plugin.<br>
+            The default, <tt>eng</tt>, is English, which is built into the plugin.</td>
     </tr>
     <tr>
         <td><tt>ClassicFont</tt></td>
@@ -314,6 +327,14 @@ Settings for the ASCII art themes. You can use any values. A setting you leave o
 ### Section `[TCPanels]`
 
 The colors of the built-in `TC Panels` theme. The plugin calculates them automatically from the file panel settings in `wincmd.ini`. To override a color, copy the setting from one of the `[Theme...]` sections and give it your own value. To hide this theme in the theme menu, set `Show=0`. You cannot change the name `TC Panels`.
+
+## Interface languages
+
+Translations of the interface text are in the `langs` subfolder of the plugin folder. The files have the `.lng` extension. The file name is a three-letter code of the language, for example `rus` for Russian or `ell` for Greek. We recommend the ISO 639 codes.
+
+A translation file has one `key=translation` line per text. The encoding is UTF-8, with or without a BOM. Lines that start with `;` are comments. `%1` and `%2` are values that the plugin inserts, for example the size of a picture.
+
+The plugin comes with a Russian translation, `rus.lng`, and a template for other languages, `template.lng`. English is built in. It also fills in any text that a translation leaves out.
 
 ## License
 
