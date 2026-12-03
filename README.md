@@ -292,6 +292,14 @@ Settings for the ASCII art themes. You can use any values. A setting you leave o
         <td>— the name of the theme in the theme menu. Use any name you like.</td>
     </tr>
     <tr>
+        <td><nobr><tt>Name-&lt;lng&gt;</tt></nobr></td>
+        <td><em>theme name</em></td>
+        <td><em>Optional.</em><br>
+            <tt>&lt;lng&gt;</tt> — the value of <tt>Language</tt> in the <tt>[Preferences]</tt> section.<br>
+            <em>Theme name</em> — any name. The theme menu shows it when the language <tt>&lt;lng&gt;</tt> is selected.<br>
+            For example, the name from <tt>Name-rus</tt> appears in the menu when <tt>Language=rus</tt>.</td>
+    </tr>
+    <tr>
         <td><tt>Show</tt></td>
         <td><tt>1</tt><br>
             <tt>0</tt></td>
@@ -330,11 +338,13 @@ The colors of the built-in `TC Panels` theme. The plugin calculates them automat
 
 ## Interface languages
 
-Translations of the interface text are in the `langs` subfolder of the plugin folder. The files have the `.lng` extension. The file name is a three-letter code of the language, for example `rus` for Russian or `ell` for Greek. We recommend the ISO 639 codes.
+Translations of the interface text are in the `langs` subfolder of the plugin folder. The files have the `.lng` extension. The file name is a code of the language in three Latin letters. Any three Latin letters work, but we recommend the ISO 639 codes, for example `rus` for Russian or `ell` for Greek.
 
 A translation file has one `key=translation` line per text. The encoding is UTF-8, with or without a BOM. Lines that start with `;` are comments. `%1` and `%2` are values that the plugin inserts, for example the size of a picture.
 
 The plugin comes with a Russian translation, `rus.lng`, and a template for other languages, `template.lng`. English is built in. It also fills in any text that a translation leaves out.
+
+To translate theme names, use the [`Name-<lng>`](#sections-theme1-theme8) setting.
 
 ## License
 

@@ -895,21 +895,13 @@ mod tests {
     /// The sample ini shipped with the plugin is read without surprises.
     #[test]
     fn shipped_sample_ini() {
-        let text = include_str!("../NFOLister.sample.ini");
-        let mut map = Ini::new();
-        let mut sec = String::new();
-        for line in text.lines() {
-            let line = line.trim();
-            if line.starts_with(';') || line.is_empty() {
-                continue;
-            }
-            if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-                sec = name.to_string();
-            } else if let Some((k, v)) = line.split_once('=') {
-                map.insert((sec.clone(), k.trim().to_string()), v.trim().to_string());
-            }
-        }
-        let s = Settings::from_lookup(|a, b| map.get(&(a.to_string(), b.to_string())).cloned(), |_, _| None);
+        // Our own UTF-8 reader, as in the plugin (the file has a BOM).
+        let ini = crate::inifile::IniFile::parse(include_str!("../NFOLister.sample.ini"));
+        let s = Settings::from_lookup(|a, b| ini.get(a, b), |_, _| None);
+        // Theme names in Russian (Name-rus) when Language=rus.
+        let rus = Settings::from_lookup(|a, b| if b == "Language" { Some("rus".into()) } else { ini.get(a, b) }, |_, _| None);
+        let rus_names: Vec<&str> = rus.themes.iter().skip(2).map(|t| t.name.as_str()).collect();
+        assert_eq!(rus_names, ["DOS", "ЭЛТ", "Кибердиско"]);
         let names: Vec<&str> = s.themes.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, ["Default", "TC Panels", "DOS", "CRT", "Cyberdisco"]);
         assert_eq!(s.theme, ThemeId::Default);

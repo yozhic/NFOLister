@@ -4,6 +4,7 @@
 pub mod config;
 pub mod glow;
 pub mod i18n;
+pub mod inifile;
 pub mod paths;
 pub mod pdf;
 pub mod png;
