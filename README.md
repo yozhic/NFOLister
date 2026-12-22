@@ -5,7 +5,7 @@
 > [!WARNING]
 > Made by a robot.
 
-A Total Commander plugin for viewing ASCII art, usually `.nfo` or `.diz` files.  
+A Total Commander plugin for viewing ASCII art, usually `.nfo`, `.diz` or `.asc` files.  
 
 > [!IMPORTANT]
 > **Requirements.** The plugin needs:  
@@ -26,7 +26,7 @@ Code written with Claude Opus 5.5 \<noreply@anthropic.com\>.
 
 ## Screenshots
 
-<img src="https://github.com/yozhic/NFOLister/blob/main/screenshots/dos-light.png" width="100"> <img src="https://github.com/yozhic/NFOLister/blob/main/screenshots/dos-dark.png" width="100"> <img src="https://github.com/yozhic/NFOLister/blob/main/screenshots/cyberdisco-dark.png" width="100"> <img src="https://github.com/yozhic/NFOLister/blob/main/screenshots/crt-dark.png" width="100"> <img src="https://github.com/yozhic/NFOLister/blob/main/screenshots/tc-panels-dark.png" width="100">
+<img src="https://github.com/yozhic/NFOLister/blob/main/screenshots/dos-light.png" width="120"> <img src="https://github.com/yozhic/NFOLister/blob/main/screenshots/dos-dark.png" width="120"> <img src="https://github.com/yozhic/NFOLister/blob/main/screenshots/cyberdisco-dark.png" width="120"> <img src="https://github.com/yozhic/NFOLister/blob/main/screenshots/crt-dark.png" width="120"> <img src="https://github.com/yozhic/NFOLister/blob/main/screenshots/tc-panels-dark.png" width="120">
 
 ## Description
 
