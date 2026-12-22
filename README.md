@@ -26,9 +26,7 @@ Code written with Claude Opus 5.5 \<noreply@anthropic.com\>.
 
 ## Screenshots
 
-![DOS Light](screenshots/dos-light.png =50x) ![DOS Dark](screenshots/dos-dark.png =50x)  
-![Cyberdisco Dark](screenshots/cyberdisco-dark.png =50x) ![CRT Dark](screenshots/crt-dark.png =50x)  
-![TC Panels Dark](screenshots/tc-panels-dark.png =50x)
+<img src="https://github.com/yozhic/NFOLister/blob/main/screenshots/dos-light.png" width="180"> <img src="https://github.com/yozhic/NFOLister/blob/main/screenshots/dos-dark.png" width="180"> <img src="https://github.com/yozhic/NFOLister/blob/main/screenshots/cyberdisco-dark.png" width="180"> <img src="https://github.com/yozhic/NFOLister/blob/main/screenshots/crt-dark.png" width="180"> <img src="https://github.com/yozhic/NFOLister/blob/main/screenshots/tc-panels-dark.png" width="180">
 
 ## Description
 
