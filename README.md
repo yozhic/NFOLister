@@ -15,6 +15,7 @@ A Total Commander plugin for viewing ASCII art, usually `.nfo` or `.diz` files.
 Built on the engine of [iNFekt NFO Viewer](https://github.com/syndicodefront/infekt) (the `infekt-core` library). The iNFekt interface is not used.  
 Code written with Claude Opus 5.5 \<noreply@anthropic.com\>.  
 
+- [Screenshots](#screenshots)
 - [Description](#description)
 - [Installation](#installation)
 - [Keyboard shortcuts](#keyboard-shortcuts)
@@ -22,6 +23,12 @@ Code written with Claude Opus 5.5 \<noreply@anthropic.com\>.
 - [Interface languages](#interface-languages)
 - [License](#license)
 - [Acknowledgements](#acknowledgements)
+
+## Screenshots
+
+![DOS Light](screenshots/dos-light.png =50x) ![DOS Dark](screenshots/dos-dark.png =50x)  
+![Cyberdisco Dark](screenshots/cyberdisco-dark.png =50x) ![CRT Dark](screenshots/crt-dark.png =50x)  
+![TC Panels Dark](screenshots/tc-panels-dark.png =50x)
 
 ## Description
 
