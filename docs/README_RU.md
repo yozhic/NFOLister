@@ -15,6 +15,7 @@
 На основе [iNFekt NFO Viewer](https://github.com/syndicodefront/infekt) (используется движок `infekt-core`, интерфейс не используется).  
 Код написан в Claude Opus 5.5 \<noreply@anthropic.com\>.  
 
+- [Снимки экрана](#снимки-экрана)
 - [Описание](#описание)
 - [Установка](#установка)
 - [Сочетания клавиш](#сочетания-клавиш)
@@ -22,6 +23,10 @@
 - [Языки интерфейса](#языки-интерфейса)
 - [Лицензия](#лицензия)
 - [Благодарности](#благодарности)
+
+## Снимки экрана
+
+<img src="https://github.com/yozhic/NFOLister/blob/main/screenshots/dos-light.png" width="120"> <img src="https://github.com/yozhic/NFOLister/blob/main/screenshots/dos-dark.png" width="120"> <img src="https://github.com/yozhic/NFOLister/blob/main/screenshots/cyberdisco-dark.png" width="120"> <img src="https://github.com/yozhic/NFOLister/blob/main/screenshots/crt-dark.png" width="120"> <img src="https://github.com/yozhic/NFOLister/blob/main/screenshots/tc-panels-dark.png" width="120">
 
 ## Описание
 
