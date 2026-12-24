@@ -1,8 +1,8 @@
 [package]
 name = "nfolister"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
-description = "NFOLister: Total Commander Lister plugin (WLX) for NFO and DIZ files, based on the iNFekt engine."
+description = "NFOLister: Total Commander Lister plugin (WLX) for NFO, DIZ and ASC files, based on the iNFekt engine."
 license = "GPL-2.0-only"
 publish = false
 
