@@ -26,7 +26,7 @@ pub const LCS_BACKWARDS: i32 = 8;
 
 pub const ITM_PERCENT: u32 = 0xFFFE;
 
-const DETECT_STRING: &str = "EXT=\"NFO\" | EXT=\"DIZ\"";
+const DETECT_STRING: &str = "EXT=\"NFO\" | EXT=\"DIZ\" | EXT=\"ASC\"";
 
 #[repr(C)]
 pub struct ListDefaultParamStruct {
